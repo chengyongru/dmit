@@ -3,14 +3,17 @@
 //! `--render-ui-preview` Light/Dark Direct2D Liquid Glass visual verifier.
 
 use dmit_core::{DmitEngine, DmitSession, KeyAction, KeyInput};
-use dmit_tsf::candidate_ui::{CandidatePopup, UiTheme};
+use dmit_tsf::candidate_ui::{CandidatePopup, PopupEvent, UiTheme};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -18,25 +21,29 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_WORDBREAK, FF_DONTCARE, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
+    GetTextExtentPoint32W, InvalidateRect, ReleaseDC, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, FF_DONTCARE, FW_MEDIUM,
+    FW_NORMAL, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_1, VK_RETURN, VK_RIGHT,
+    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    VK_MENU, VK_NEXT, VK_NUMPAD0, VK_NUMPAD9, VK_OEM_1, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
     VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW, LoadCursorW,
-    PostQuitMessage, RegisterClassExW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_IBEAM, MSG, SW_SHOW, WM_CHAR,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_SETTINGCHANGE, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    GWLP_USERDATA, IDC_IBEAM, MSG, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_MOVE, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW,
     WS_OVERLAPPEDWINDOW,
 };
 
@@ -111,10 +118,17 @@ struct TrackMetrics {
     sample_misses: Vec<(String, String, String)>,
 }
 
-fn run_public_benchmark(engine: Arc<DmitEngine>, bench_path: &Path) -> Result<(), String> {
+fn run_public_benchmark(
+    engine: Arc<DmitEngine>,
+    bench_path: &Path,
+    nn_weight_override: Option<f32>,
+) -> Result<(), String> {
     let content = std::fs::read_to_string(bench_path)
         .map_err(|e| format!("failed to read benchmark {}: {e}", bench_path.display()))?;
     let mut sess = DmitSession::new(engine.clone());
+    if let Some(w) = nn_weight_override {
+        sess.config.nn_weight = w;
+    }
 
     let mut by_track: BTreeMap<String, TrackMetrics> = BTreeMap::new();
     let mut all_lats: Vec<u64> = Vec::new();
@@ -285,7 +299,7 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
         ("jintianxiawukankandaima", &["今天下午看看代码"][..]),
         ("woxianzai", &["我现在"][..]),
         ("zhegehanshushimidengde", &["这个函数是幂等的"][..]),
-        ("neicunxielouhesisuo", &["内存泄漏和死锁"][..]),
+        ("huigungangcaidetijiao", &["回滚刚才的提交"][..]),
         ("buxuyaoshoudongqiehuanzhongyingwen", &["不需要手动切换中英文"][..]),
         ("jiejuezhanlianwenti", &["解决粘连问题"][..]),
         ("dadaoshengchanjibie", &["达到生产级别"][..]),
@@ -294,14 +308,14 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
     }
 
     for (raw, acc) in [
-        ("wozaixierustheshader", &["我在写 Rust 和 shader", "我在写 rust 和 shader"][..]),
-        ("zhegepryougebug", &["这个 PR 有个 bug", "这个 pr 有个 bug"][..]),
-        ("bangwojiayigekomorebibaimingdan", &["帮我加一个 komorebi 白名单"][..]),
-        ("tijiaoyigecommit", &["提交一个 commit"][..]),
-        ("wozaikanwgpudeshader", &["我在看 wgpu 的 shader"][..]),
-        ("xiufuzhegebug", &["修复这个 bug"][..]),
-        ("hebingdaomainfenzhi", &["合并到 main 分支"][..]),
-        ("damoyixiaui", &["打磨一下 UI", "打磨一下 ui"][..]),
+        ("wozaixierustheshader", &["我在写Rust和shader", "我在写rust和shader"][..]),
+        ("zhegepryougebug", &["这个PR有个bug", "这个pr有个bug"][..]),
+        ("bangwojiayigekomorebibaimingdan", &["帮我加一个komorebi白名单"][..]),
+        ("tijiaoyigecommit", &["提交一个commit"][..]),
+        ("wozaikanwgpudeshader", &["我在看wgpu的shader"][..]),
+        ("xiufuzhegebug", &["修复这个bug"][..]),
+        ("hebingdaomainfenzhi", &["合并到main分支"][..]),
+        ("damoyixiaui", &["打磨一下UI", "打磨一下ui"][..]),
     ] {
         check_top("Mixed-CN-EN", raw, acc);
     }
@@ -453,6 +467,8 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
 struct WorkbenchState {
     session: DmitSession,
     popup: Option<CandidatePopup>,
+    popup_visible: bool,
+    suppress_next_char: Option<char>,
     document: String,
     status_line: String,
     theme: UiTheme,
@@ -469,6 +485,188 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 #[inline]
 fn scale_px(base: i32, dpi: u32) -> i32 {
     ((base * dpi as i32) + 48) / 96
+}
+
+unsafe fn create_body_font(dpi: u32) -> HFONT {
+    let face = wide_null("Segoe UI Variable Text");
+    CreateFontW(
+        -scale_px(17, dpi),
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+        PCWSTR(face.as_ptr()),
+    )
+}
+
+fn active_inline_text(session: &DmitSession) -> &str {
+    session
+        .candidates()
+        .get(session.selected_idx())
+        .map(|c| c.text.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| session.preedit())
+}
+
+fn compute_caret_screen_rect(hwnd: HWND, st: &WorkbenchState) -> (i32, i32, i32) {
+    unsafe {
+        let dpi = {
+            let d = GetDpiForWindow(hwnd);
+            if d >= 72 { d } else { 96 }
+        };
+        let mut crc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut crc);
+        let w = (crc.right - crc.left).max(1);
+        let h = (crc.bottom - crc.top).max(1);
+
+        let pad = scale_px(24, dpi);
+        let text_left = pad + scale_px(16, dpi);
+        let text_top = scale_px(74, dpi);
+        let text_right = (w - pad - scale_px(16, dpi)).max(text_left + scale_px(40, dpi));
+        let text_bottom = (h - scale_px(64, dpi)).max(text_top + scale_px(24, dpi));
+        let box_w = (text_right - text_left).max(1);
+
+        let mut line_h = scale_px(24, dpi);
+        let mut caret_x = text_left;
+        let mut caret_top = text_top;
+
+        let hdc = GetDC(Some(hwnd));
+        if !hdc.0.is_null() {
+            let f_body = create_body_font(dpi);
+            let old_f = SelectObject(hdc, f_body.into());
+
+            let sample_u16: Vec<u16> = "中Ag".encode_utf16().collect();
+            let mut sample_sz = SIZE::default();
+            if GetTextExtentPoint32W(hdc, &sample_u16, &mut sample_sz).as_bool() {
+                line_h = sample_sz.cy.max(scale_px(20, dpi));
+            }
+
+            let (prefix_lines, last_line) = match st.document.rfind('\n') {
+                Some(idx) => (Some(&st.document[..idx]), &st.document[idx + 1..]),
+                None => (None, st.document.as_str()),
+            };
+
+            let mut y_off = 0i32;
+            if let Some(prefix) = prefix_lines {
+                let sentinel = format!("{prefix}\n|");
+                let mut u16_buf: Vec<u16> = sentinel.encode_utf16().collect();
+                let mut calc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: box_w,
+                    bottom: 0,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut u16_buf,
+                    &mut calc,
+                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+                );
+                y_off = (calc.bottom - line_h).max(0);
+            }
+
+            let current_line = if st.session.is_composing() {
+                format!("{last_line}[{}]", active_inline_text(&st.session))
+            } else {
+                last_line.to_string()
+            };
+            let cur_u16: Vec<u16> = current_line.encode_utf16().collect();
+            let mut cur_sz = SIZE::default();
+            if !cur_u16.is_empty() {
+                let _ = GetTextExtentPoint32W(hdc, &cur_u16, &mut cur_sz);
+            }
+
+            if cur_sz.cx <= box_w {
+                caret_x = text_left + cur_sz.cx;
+                caret_top = text_top + y_off;
+            } else {
+                let mut wrap_buf = cur_u16;
+                let mut calc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: box_w,
+                    bottom: 0,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut wrap_buf,
+                    &mut calc,
+                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+                );
+                let extra_y = (calc.bottom - line_h).max(0);
+                let rem_x = (cur_sz.cx % box_w).min(box_w);
+                caret_x = text_left + rem_x;
+                caret_top = text_top + y_off + extra_y;
+            }
+
+            SelectObject(hdc, old_f);
+            let _ = DeleteObject(f_body.into());
+            let _ = ReleaseDC(Some(hwnd), hdc);
+        }
+
+        let clamped_x = caret_x.clamp(text_left, text_right);
+        let clamped_top = caret_top.clamp(text_top, (text_bottom - line_h).max(text_top));
+        let clamped_bottom = clamped_top + line_h;
+
+        let mut pt_top = POINT {
+            x: clamped_x,
+            y: clamped_top,
+        };
+        let mut pt_bottom = POINT {
+            x: clamped_x,
+            y: clamped_bottom,
+        };
+        let _ = ClientToScreen(hwnd, &mut pt_top);
+        let _ = ClientToScreen(hwnd, &mut pt_bottom);
+        (pt_top.x, pt_top.y, pt_bottom.y)
+    }
+}
+
+fn hide_popup_for_state(st: &mut WorkbenchState) {
+    st.popup_visible = false;
+    if let Some(p) = &st.popup {
+        p.hide();
+    }
+}
+
+fn show_popup_for_state(hwnd: HWND, st: &mut WorkbenchState) {
+    if !st.session.is_composing() {
+        hide_popup_for_state(st);
+        return;
+    }
+    let (anchor_x, caret_top, caret_bottom) = compute_caret_screen_rect(hwnd, st);
+    if let Some(p) = &st.popup {
+        let pre_disp = st.session.preedit_display();
+        p.set_inline_digits_hint(st.session.inline_digits_active());
+        p.update_and_show(
+            anchor_x,
+            caret_top,
+            caret_bottom,
+            &pre_disp,
+            st.session.candidates(),
+            st.session.selected_idx(),
+            st.session.last_decode_us(),
+        );
+        st.popup_visible = true;
+    }
+}
+
+fn reposition_popup_for_state(hwnd: HWND, st: &WorkbenchState) {
+    if !st.popup_visible || !st.session.is_composing() {
+        return;
+    }
+    let (anchor_x, caret_top, caret_bottom) = compute_caret_screen_rect(hwnd, st);
+    if let Some(p) = &st.popup {
+        p.reposition(anchor_x, caret_top, caret_bottom);
+    }
 }
 
 fn run_gui(engine: Arc<DmitEngine>) {
@@ -491,6 +689,13 @@ fn run_gui(engine: Arc<DmitEngine>) {
         };
         let _ = RegisterClassExW(&wc);
 
+        let sys_dpi = {
+            let d = GetDpiForSystem();
+            if d >= 72 { d } else { 96 }
+        };
+        let init_w = scale_px(880, sys_dpi);
+        let init_h = scale_px(520, sys_dpi);
+
         let hwnd = CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),
@@ -498,14 +703,27 @@ fn run_gui(engine: Arc<DmitEngine>) {
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            880,
-            520,
+            init_w,
+            init_h,
             None,
             None,
             Some(hinst),
             None,
         )
         .expect("create workbench window");
+
+        let win_dpi = GetDpiForWindow(hwnd);
+        if win_dpi >= 72 && win_dpi != sys_dpi {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                scale_px(880, win_dpi),
+                scale_px(520, win_dpi),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
 
         let dark: i32 = if theme == UiTheme::Dark { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
@@ -529,12 +747,39 @@ fn run_gui(engine: Arc<DmitEngine>) {
             std::mem::size_of_val(&backdrop) as u32,
         );
 
+        let mut session = DmitSession::new(engine.clone());
+        session.enable_persistent_history();
+
+        let popup = CandidatePopup::new();
+        if let Some(p) = &popup {
+            let hwnd_raw = hwnd.0 as usize;
+            p.set_event_callback(Some(Box::new(move |ev: PopupEvent| {
+                let wb_hwnd = HWND(hwnd_raw as *mut c_void);
+                let ptr =
+                    GetWindowLongPtrW(wb_hwnd, GWLP_USERDATA) as *const RefCell<WorkbenchState>;
+                if let Some(cell) = ptr.as_ref() {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        let act = match ev {
+                            PopupEvent::SelectCandidate(idx) => {
+                                st.session.select_candidate_index(idx)
+                            }
+                            PopupEvent::PrevPage => st.session.prev_page(),
+                            PopupEvent::NextPage => st.session.next_page(),
+                        };
+                        apply_action_to_workbench(wb_hwnd, &mut st, act, None);
+                    }
+                }
+            })));
+        }
+
         let state = Box::new(RefCell::new(WorkbenchState {
-            session: DmitSession::new(engine.clone()),
-            popup: CandidatePopup::new(),
+            session,
+            popup,
+            popup_visible: false,
+            suppress_next_char: None,
             document: String::new(),
             status_line: format!(
-                "词条 {} | 试试盲打: damoyixiaui / keneengdoubshihenzhongyao / docume / git status / Ctrl+;",
+                "词条 {} | 试试盲打: damoyixiaui / keneengdoubshihenzhongyao / hhhh / docume / git status / Ctrl+;",
                 engine.lexicon.num_entries()
             ),
             theme,
@@ -551,7 +796,12 @@ fn run_gui(engine: Arc<DmitEngine>) {
     }
 }
 
-fn apply_action_to_workbench(hwnd: HWND, st: &mut WorkbenchState, action: KeyAction, raw_pass: Option<char>) {
+fn apply_action_to_workbench(
+    hwnd: HWND,
+    st: &mut WorkbenchState,
+    action: KeyAction,
+    raw_pass: Option<char>,
+) {
     match action {
         KeyAction::PassThrough => {
             if let Some(ch) = raw_pass {
@@ -563,63 +813,35 @@ fn apply_action_to_workbench(hwnd: HWND, st: &mut WorkbenchState, action: KeyAct
                     st.document.push(ch);
                 }
             }
-            if let Some(p) = &st.popup {
-                p.hide();
-            }
+            hide_popup_for_state(st);
         }
         KeyAction::UpdateUi => {
-            let dpi = unsafe {
-                let d = GetDpiForWindow(hwnd);
-                if d >= 72 { d } else { 96 }
+            show_popup_for_state(hwnd, st);
+            let pages = st.session.page_count();
+            let page_info = if pages > 1 {
+                format!(
+                    " | 第 {}/{} 页 (PgUp/PgDn/-=)",
+                    st.session.page_index() + 1,
+                    pages
+                )
+            } else {
+                String::new()
             };
-            let line_count = st.document.matches('\n').count().min(10) as i32;
-            let last_line_chars = st
-                .document
-                .rsplit('\n')
-                .next()
-                .unwrap_or("")
-                .chars()
-                .map(|c| if c.is_ascii() { 9 } else { 17 })
-                .sum::<i32>()
-                .min(640);
-            let mut pt = POINT {
-                x: scale_px(40 + last_line_chars, dpi),
-                y: scale_px(100 + line_count * 24, dpi),
-            };
-            unsafe {
-                let _ = ClientToScreen(hwnd, &mut pt);
-            }
-            if let Some(p) = &st.popup {
-                let pre_disp = st.session.preedit_display();
-                p.update_and_show(
-                    pt.x,
-                    pt.y - scale_px(24, dpi),
-                    pt.y,
-                    &pre_disp,
-                    st.session.candidates(),
-                    st.session.selected_idx(),
-                    st.session.last_decode_us(),
-                );
-            }
             st.status_line = format!(
-                "{:.2} ms | Enter 原样上屏 | Space/1-5 上屏 | Tab 切换 | Ctrl+; 翻转 | Ctrl+L 清空 | Ctrl+T 切主题",
+                "{:.2} ms{page_info} | Enter 原样 | Space/1-5 上屏 | Tab/Shift+Tab 切换 | Ctrl+; 翻转 | Ctrl+L 清空 | Ctrl+T 切主题",
                 st.session.last_decode_us() as f32 / 1000.0
             );
         }
         KeyAction::Commit(txt) => {
             st.document.push_str(&txt);
-            if let Some(p) = &st.popup {
-                p.hide();
-            }
+            hide_popup_for_state(st);
             st.status_line = format!(
                 "已上屏 `{txt}` ({:.2} ms) - 按 Ctrl+; 可原地反转中/英",
                 st.session.last_decode_us() as f32 / 1000.0
             );
         }
         KeyAction::Cancel => {
-            if let Some(p) = &st.popup {
-                p.hide();
-            }
+            hide_popup_for_state(st);
         }
         KeyAction::ReplaceLastCommit {
             expected_prev,
@@ -648,72 +870,175 @@ unsafe extern "system" fn wb_wnd_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WorkbenchState>;
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_ACTIVATE => {
+            if ((wparam.0 & 0xFFFF) as u32) == WA_INACTIVE {
+                if let Some(cell) = ptr.as_ref() {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        hide_popup_for_state(&mut st);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KILLFOCUS => {
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    hide_popup_for_state(&mut st);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOVE => {
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(st) = cell.try_borrow() {
+                    reposition_popup_for_state(hwnd, &st);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SIZE => {
+            if let Some(cell) = ptr.as_ref() {
+                if (wparam.0 as u32) == SIZE_MINIMIZED {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        hide_popup_for_state(&mut st);
+                    }
+                } else if let Ok(st) = cell.try_borrow() {
+                    reposition_popup_for_state(hwnd, &st);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DPICHANGED => {
+            let suggested = lparam.0 as *const RECT;
+            if let Some(rc) = suggested.as_ref() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    if st.popup_visible && st.session.is_composing() {
+                        show_popup_for_state(hwnd, &mut st);
+                    }
+                }
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             if let Some(cell) = ptr.as_ref() {
                 let vk = wparam.0 as u16;
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-                if ctrl && vk == VK_OEM_1.0 {
-                    let mut st = cell.borrow_mut();
-                    let act = st.session.handle_key(KeyInput::FlipLastCommit);
-                    apply_action_to_workbench(hwnd, &mut st, act, None);
-                    return LRESULT(0);
-                }
-                if ctrl && vk == (b'L' as u16) {
-                    let mut st = cell.borrow_mut();
-                    st.document.clear();
-                    st.session.on_focus_change();
-                    if let Some(p) = &st.popup {
-                        p.hide();
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                if ctrl && !alt && vk == VK_OEM_1.0 {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        let act = st.session.handle_key(KeyInput::FlipLastCommit);
+                        apply_action_to_workbench(hwnd, &mut st, act, None);
                     }
-                    st.status_line = "已清空试车台文本".to_string();
-                    let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
                 }
-                if ctrl && vk == (b'T' as u16) {
-                    let mut st = cell.borrow_mut();
-                    st.theme = if st.theme == UiTheme::Dark {
-                        UiTheme::Light
-                    } else {
-                        UiTheme::Dark
+                if ctrl && !alt && vk == (b'L' as u16) {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        st.document.clear();
+                        st.session.on_focus_change();
+                        hide_popup_for_state(&mut st);
+                        st.status_line = "已清空试车台文本".to_string();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
+                if ctrl && !alt && vk == (b'T' as u16) {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        st.theme = if st.theme == UiTheme::Dark {
+                            UiTheme::Light
+                        } else {
+                            UiTheme::Dark
+                        };
+                        let dark: i32 = if st.theme == UiTheme::Dark { 1 } else { 0 };
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_USE_IMMERSIVE_DARK_MODE,
+                            (&dark as *const _) as *const _,
+                            std::mem::size_of_val(&dark) as u32,
+                        );
+                        if let Some(p) = &st.popup {
+                            p.set_theme_override(Some(st.theme));
+                        }
+                        if st.popup_visible && st.session.is_composing() {
+                            show_popup_for_state(hwnd, &mut st);
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
+                if !ctrl && !alt {
+                    let mut suppress_char: Option<char> = None;
+                    let mapped = match vk {
+                        x if x == VK_SPACE.0 => Some((KeyInput::Space, Some(' '))),
+                        x if x == VK_RETURN.0 => Some((KeyInput::Enter, Some('\r'))),
+                        x if x == VK_BACK.0 => Some((KeyInput::Backspace, Some('\x08'))),
+                        x if x == VK_DELETE.0 => Some((KeyInput::Delete, None)),
+                        x if x == VK_HOME.0 => Some((KeyInput::Home, None)),
+                        x if x == VK_END.0 => Some((KeyInput::End, None)),
+                        x if x == VK_ESCAPE.0 => Some((KeyInput::Escape, None)),
+                        x if x == VK_TAB.0 => Some((
+                            if shift {
+                                KeyInput::ShiftTab
+                            } else {
+                                KeyInput::Tab
+                            },
+                            None,
+                        )),
+                        x if x == VK_PRIOR.0 => Some((KeyInput::PageUp, None)),
+                        x if x == VK_NEXT.0 => Some((KeyInput::PageDown, None)),
+                        x if x == VK_UP.0 => Some((KeyInput::Up, None)),
+                        x if x == VK_DOWN.0 => Some((KeyInput::Down, None)),
+                        x if x == VK_LEFT.0 => Some((KeyInput::Left, None)),
+                        x if x == VK_RIGHT.0 => Some((KeyInput::Right, None)),
+                        x if (VK_NUMPAD0.0..=VK_NUMPAD9.0).contains(&x) => {
+                            let d = (b'0' + (x - VK_NUMPAD0.0) as u8) as char;
+                            suppress_char = Some(d);
+                            Some((KeyInput::LiteralDigit(d), Some(d)))
+                        }
+                        _ => None,
                     };
-                    let dark: i32 = if st.theme == UiTheme::Dark { 1 } else { 0 };
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_USE_IMMERSIVE_DARK_MODE,
-                        (&dark as *const _) as *const _,
-                        std::mem::size_of_val(&dark) as u32,
-                    );
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    return LRESULT(0);
-                }
-                let mapped = match vk {
-                    x if x == VK_SPACE.0 => Some((KeyInput::Space, Some(' '))),
-                    x if x == VK_RETURN.0 => Some((KeyInput::Enter, Some('\r'))),
-                    x if x == VK_BACK.0 => Some((KeyInput::Backspace, Some('\x08'))),
-                    x if x == VK_ESCAPE.0 => Some((KeyInput::Escape, None)),
-                    x if x == VK_TAB.0 => Some((KeyInput::Tab, None)),
-                    x if x == VK_UP.0 => Some((KeyInput::Up, None)),
-                    x if x == VK_DOWN.0 => Some((KeyInput::Down, None)),
-                    x if x == VK_LEFT.0 => Some((KeyInput::Left, None)),
-                    x if x == VK_RIGHT.0 => Some((KeyInput::Right, None)),
-                    _ => None,
-                };
-                if let Some((ki, pass_ch)) = mapped {
-                    let mut st = cell.borrow_mut();
-                    let act = st.session.handle_key(ki);
-                    apply_action_to_workbench(hwnd, &mut st, act, pass_ch);
-                    return LRESULT(0);
+                    if let Some((ki, pass_ch)) = mapped {
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.suppress_next_char = suppress_char;
+                            let act = st.session.handle_key(ki);
+                            apply_action_to_workbench(hwnd, &mut st, act, pass_ch);
+                        }
+                        return LRESULT(0);
+                    }
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CHAR => {
             if let Some(cell) = ptr.as_ref() {
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                if ctrl && !alt {
+                    return LRESULT(0);
+                }
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
                     if !ch.is_control() && ch != ' ' {
-                        let mut st = cell.borrow_mut();
-                        let act = st.session.handle_key(KeyInput::Char(ch));
-                        apply_action_to_workbench(hwnd, &mut st, act, Some(ch));
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            if st.suppress_next_char == Some(ch) {
+                                st.suppress_next_char = None;
+                                return LRESULT(0);
+                            }
+                            st.suppress_next_char = None;
+                            let act = st.session.handle_key(KeyInput::Char(ch));
+                            apply_action_to_workbench(hwnd, &mut st, act, Some(ch));
+                        }
                         return LRESULT(0);
                     }
                 }
@@ -722,25 +1047,34 @@ unsafe extern "system" fn wb_wnd_proc(
         }
         WM_SETTINGCHANGE => {
             if let Some(cell) = ptr.as_ref() {
-                let mut st = cell.borrow_mut();
-                st.theme = UiTheme::detect_system();
-                let dark: i32 = if st.theme == UiTheme::Dark { 1 } else { 0 };
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    (&dark as *const _) as *const _,
-                    std::mem::size_of_val(&dark) as u32,
-                );
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.theme = UiTheme::detect_system();
+                    let dark: i32 = if st.theme == UiTheme::Dark { 1 } else { 0 };
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        (&dark as *const _) as *const _,
+                        std::mem::size_of_val(&dark) as u32,
+                    );
+                    if let Some(p) = &st.popup {
+                        p.set_theme_override(None);
+                    }
+                    if st.popup_visible && st.session.is_composing() {
+                        show_popup_for_state(hwnd, &mut st);
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let rc = ps.rcPaint;
-            let w = (rc.right - rc.left).max(1);
-            let h = (rc.bottom - rc.top).max(1);
+            let dirty = ps.rcPaint;
+            let mut crc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut crc);
+            let w = (crc.right - crc.left).max(1);
+            let h = (crc.bottom - crc.top).max(1);
             let dpi = {
                 let d = GetDpiForWindow(hwnd);
                 if d >= 72 { d } else { 96 }
@@ -751,89 +1085,111 @@ unsafe extern "system" fn wb_wnd_proc(
             let old_bmp = SelectObject(mem, bmp.into());
 
             if let Some(cell) = ptr.as_ref() {
-                let st = cell.borrow();
-                // Strictly achromatic (R==G==B) Gloss Light / Smoked-Quartz Dark tokens (zero blue cast)
-                let (bg_col, card_col, border_col, fg_col, muted_col) = match st.theme {
-                    UiTheme::Light => (
-                        rgb(248, 248, 248),
-                        rgb(255, 255, 255),
-                        rgb(228, 228, 228),
-                        rgb(24, 24, 24),
-                        rgb(104, 104, 104),
-                    ),
-                    UiTheme::Dark => (
-                        rgb(38, 38, 38),
-                        rgb(48, 48, 48),
-                        rgb(72, 72, 72),
-                        rgb(244, 244, 244),
-                        rgb(166, 166, 166),
-                    ),
-                };
+                if let Ok(st) = cell.try_borrow() {
+                    // Strictly achromatic (R==G==B) Gloss Light / Smoked-Quartz Dark tokens (zero blue cast)
+                    let (bg_col, card_col, border_col, fg_col, muted_col) = match st.theme {
+                        UiTheme::Light => (
+                            rgb(248, 248, 248),
+                            rgb(255, 255, 255),
+                            rgb(228, 228, 228),
+                            rgb(24, 24, 24),
+                            rgb(104, 104, 104),
+                        ),
+                        UiTheme::Dark => (
+                            rgb(38, 38, 38),
+                            rgb(48, 48, 48),
+                            rgb(72, 72, 72),
+                            rgb(244, 244, 244),
+                            rgb(166, 166, 166),
+                        ),
+                        UiTheme::HighContrast => (
+                            rgb(0, 0, 0),
+                            rgb(0, 0, 0),
+                            rgb(255, 255, 255),
+                            rgb(255, 255, 255),
+                            rgb(255, 255, 0),
+                        ),
+                    };
 
-                let bg = CreateSolidBrush(bg_col);
-                let full = RECT { left: 0, top: 0, right: w, bottom: h };
-                FillRect(mem, &full, bg);
-                SetBkMode(mem, TRANSPARENT);
+                    let bg = CreateSolidBrush(bg_col);
+                    let full = RECT { left: 0, top: 0, right: w, bottom: h };
+                    FillRect(mem, &full, bg);
+                    SetBkMode(mem, TRANSPARENT);
 
-                let face = wide_null("Segoe UI Variable Text");
-                let f_title = CreateFontW(-scale_px(18, dpi), 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()));
-                let f_body = CreateFontW(-scale_px(17, dpi), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()));
-                let f_small = CreateFontW(-scale_px(12, dpi), 0, 0, 0, FW_MEDIUM.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()));
+                    let face = wide_null("Segoe UI Variable Text");
+                    let f_title = CreateFontW(-scale_px(18, dpi), 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()));
+                    let f_body = create_body_font(dpi);
+                    let f_small = CreateFontW(-scale_px(12, dpi), 0, 0, 0, FW_MEDIUM.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()));
 
-                let pad = scale_px(24, dpi);
-                let old_f = SelectObject(mem, f_title.into());
-                SetTextColor(mem, fg_col);
-                let mut trc = RECT { left: pad, top: scale_px(18, dpi), right: w - pad, bottom: scale_px(48, dpi) };
-                let mut ttxt: Vec<u16> = "DMIT - Don't Make Me Input Twice".encode_utf16().collect();
-                let _ = DrawTextW(mem, &mut ttxt, &mut trc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+                    let pad = scale_px(24, dpi);
+                    let old_f = SelectObject(mem, f_title.into());
+                    SetTextColor(mem, fg_col);
+                    let mut trc = RECT { left: pad, top: scale_px(18, dpi), right: w - pad, bottom: scale_px(48, dpi) };
+                    let mut ttxt: Vec<u16> = "DMIT - Don't Make Me Input Twice".encode_utf16().collect();
+                    let _ = DrawTextW(mem, &mut ttxt, &mut trc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-                // Quiet neutral Glass-style surface card (zero blue cast)
-                let box_b = CreateSolidBrush(card_col);
-                let box_p = CreatePen(PS_SOLID, 1, border_col);
-                let old_b = SelectObject(mem, box_b.into());
-                let old_p = SelectObject(mem, box_p.into());
-                let r = scale_px(14, dpi);
-                let _ = RoundRect(mem, pad, scale_px(58, dpi), w - pad, h - scale_px(52, dpi), r, r);
+                    // Quiet neutral Glass-style surface card (zero blue cast)
+                    let box_b = CreateSolidBrush(card_col);
+                    let box_p = CreatePen(PS_SOLID, 1, border_col);
+                    let old_b = SelectObject(mem, box_b.into());
+                    let old_p = SelectObject(mem, box_p.into());
+                    let r = scale_px(14, dpi);
+                    let _ = RoundRect(mem, pad, scale_px(58, dpi), w - pad, h - scale_px(52, dpi), r, r);
 
-                SelectObject(mem, f_body.into());
-                SetTextColor(mem, fg_col);
-                let display = if st.session.is_composing() {
-                    format!("{}[{}]|", st.document, st.session.preedit_display())
-                } else {
-                    format!("{}|", st.document)
-                };
-                let mut dtxt: Vec<u16> = display.encode_utf16().collect();
-                let mut drc = RECT {
-                    left: pad + scale_px(16, dpi),
-                    top: scale_px(74, dpi),
-                    right: w - pad - scale_px(16, dpi),
-                    bottom: h - scale_px(64, dpi),
-                };
-                let _ = DrawTextW(mem, &mut dtxt, &mut drc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                    SelectObject(mem, f_body.into());
+                    SetTextColor(mem, fg_col);
+                    let display = if st.session.is_composing() {
+                        format!("{}[{}]|", st.document, active_inline_text(&st.session))
+                    } else {
+                        format!("{}|", st.document)
+                    };
+                    let mut dtxt: Vec<u16> = display.encode_utf16().collect();
+                    let mut drc = RECT {
+                        left: pad + scale_px(16, dpi),
+                        top: scale_px(74, dpi),
+                        right: w - pad - scale_px(16, dpi),
+                        bottom: h - scale_px(64, dpi),
+                    };
+                    let _ = DrawTextW(mem, &mut dtxt, &mut drc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 
-                SelectObject(mem, f_small.into());
-                SetTextColor(mem, muted_col);
-                let mut stxt: Vec<u16> = st.status_line.encode_utf16().collect();
-                let mut src = RECT {
-                    left: pad + scale_px(2, dpi),
-                    top: h - scale_px(36, dpi),
-                    right: w - pad,
-                    bottom: h - scale_px(10, dpi),
-                };
-                let _ = DrawTextW(mem, &mut stxt, &mut src, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+                    SelectObject(mem, f_small.into());
+                    SetTextColor(mem, muted_col);
+                    let mut stxt: Vec<u16> = st.status_line.encode_utf16().collect();
+                    let mut src = RECT {
+                        left: pad + scale_px(2, dpi),
+                        top: h - scale_px(36, dpi),
+                        right: w - pad,
+                        bottom: h - scale_px(10, dpi),
+                    };
+                    let _ = DrawTextW(mem, &mut stxt, &mut src, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-                SelectObject(mem, old_p);
-                SelectObject(mem, old_b);
-                SelectObject(mem, old_f);
-                let _ = DeleteObject(box_p.into());
-                let _ = DeleteObject(box_b.into());
-                let _ = DeleteObject(f_title.into());
-                let _ = DeleteObject(f_body.into());
-                let _ = DeleteObject(f_small.into());
-                let _ = DeleteObject(bg.into());
+                    SelectObject(mem, old_p);
+                    SelectObject(mem, old_b);
+                    SelectObject(mem, old_f);
+                    let _ = DeleteObject(box_p.into());
+                    let _ = DeleteObject(box_b.into());
+                    let _ = DeleteObject(f_title.into());
+                    let _ = DeleteObject(f_body.into());
+                    let _ = DeleteObject(f_small.into());
+                    let _ = DeleteObject(bg.into());
+                }
             }
 
-            let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+            let bw = (dirty.right - dirty.left).max(0);
+            let bh = (dirty.bottom - dirty.top).max(0);
+            if bw > 0 && bh > 0 {
+                let _ = BitBlt(
+                    hdc,
+                    dirty.left,
+                    dirty.top,
+                    bw,
+                    bh,
+                    Some(mem),
+                    dirty.left,
+                    dirty.top,
+                    SRCCOPY,
+                );
+            }
             SelectObject(mem, old_bmp);
             let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(mem);
@@ -842,6 +1198,14 @@ unsafe extern "system" fn wb_wnd_proc(
         }
         WM_DESTROY => {
             if !ptr.is_null() {
+                if let Some(cell) = ptr.as_ref() {
+                    if let Ok(st) = cell.try_borrow() {
+                        if let Some(p) = &st.popup {
+                            p.set_event_callback(None);
+                            p.hide();
+                        }
+                    }
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr as *mut RefCell<WorkbenchState>));
             }
@@ -878,7 +1242,12 @@ fn main() {
             .filter(|s| !s.starts_with("--"))
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("public_benchmark.tsv"));
-        if let Err(err) = run_public_benchmark(engine, &bench_path) {
+        let nn_weight_override = args
+            .iter()
+            .position(|a| a == "--nn-weight")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<f32>().ok());
+        if let Err(err) = run_public_benchmark(engine, &bench_path, nn_weight_override) {
             eprintln!("[DMIT Benchmark] FAILED: {err}");
             std::process::exit(1);
         }

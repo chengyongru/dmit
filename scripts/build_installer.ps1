@@ -17,7 +17,13 @@ cargo test --release --workspace
 Write-Host "[4/5] Compiling Inno Setup 6 x64 installer..." -ForegroundColor Cyan
 $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
 if (-not $iscc) {
-    foreach ($cand in @("D:\program\Inno Setup 6\ISCC.exe", "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+    foreach ($cand in @(
+        "D:\tools\InnoSetup\ISCC.exe",
+        "D:\program\Inno Setup 6\ISCC.exe",
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+    )) {
         if (Test-Path $cand) { $iscc = $cand; break }
     }
 }

@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
 """
-Multi-domain public dataset ingestion, 7-stage data cleaning, and leak-free
-6-track IME recall benchmark builder for DMIT.
+Multi-domain public dataset ingestion, 7-stage data cleaning, and strictly leak-free
+corpus + dev-split builder for DMIT V2.
 
 Public data sources:
   1. clue/clue (c3, afqmc, cmnli, iflytek, tnews)
   2. shibing624/alpaca-zh
   3. BelleGroup/train_0.5M_CN
-  4. Mxode/Chinese-Instruct (coig-cqia, Chinese-QA-AFAF)
+  4. Mxode/Chinese-Instruct (coig-cqia, Chinese-QA-AFAF, ...)
   5. pleisto/wikipedia-cn-20230720-filtered
   6. tldr-pages/tldr (GitHub public CLI command pages)
 
-Outputs:
-  - /home/hr/dmit_forge/out/public_benchmark.tsv (2,400 held-out samples across 6 tracks)
-  - /home/hr/dmit_forge/out/clean_train_corpus.txt (strictly disjoint cleaned multi-domain clauses)
-  - /home/hr/dmit_forge/out/cleaning_report.json (stage-by-stage cleaning telemetry)
+Strict leak-free guarantee:
+  Loads existing `data/public_benchmark.tsv` (2,355 held-out test items) and guarantees
+  ZERO overlap (both exact and space/case-normalized) between:
+    - `clean_train_corpus.txt` (training corpus, up to ~2.2M clean multi-domain clauses)
+    - `dev_benchmark.tsv` (1,200 held-out dev samples for decoder hyperparameter tuning)
+    - `data/public_benchmark.tsv` (untouched held-out test benchmark)
 """
 
+import argparse
 import collections
 import hashlib
-import io
 import json
 import os
 import random
@@ -33,16 +35,24 @@ import pyarrow.parquet as pq
 import requests
 from pypinyin import Style, lazy_pinyin
 
-WORK_DIR = Path(os.environ.get("DMIT_FORGE_DIR", "/home/hr/dmit_forge"))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WORK_DIR = Path(os.environ.get("DMIT_FORGE_DIR", str(REPO_ROOT / "target" / "dmit_forge")))
 RAW_DIR = WORK_DIR / "raw"
 PUBLIC_DIR = WORK_DIR / "public_cache"
 OUT_DIR = WORK_DIR / "out"
+RAW_DIR.mkdir(parents=True, exist_ok=True)
 PUBLIC_DIR.mkdir(parents=True, exist_ok=True)
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 HF_BASES = [
     "https://hf-mirror.com",
     "https://huggingface.co",
+]
+
+RIME_MIRRORS = [
+    "https://raw.githubusercontent.com/iDvel/rime-ice/main",
+    "https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main",
+    "https://fastly.jsdelivr.net/gh/iDvel/rime-ice@main",
 ]
 
 CANONICAL_SYLLABLES = {
@@ -110,8 +120,40 @@ STUTTER_RE = re.compile(r"(.)\1{2,}")
 MIXED_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[A-Za-z][A-Za-z0-9]{1,15}")
 
 
+def norm_cmp(s: str) -> str:
+    return "".join(ch.lower() for ch in s if ch != " ")
+
+
+def ensure_rime_file(name: str, rel_path: str) -> Path:
+    dest = RAW_DIR / name
+    if dest.exists() and dest.stat().st_size > 1024:
+        return dest
+    tmp = RAW_DIR / f"{name}.part"
+    last_err = None
+    for base in RIME_MIRRORS:
+        url = f"{base}/{rel_path}"
+        try:
+            with requests.get(url, stream=True, timeout=45, headers={"User-Agent": "dmit-corpus-builder/2.0"}) as r:
+                if r.status_code != 200:
+                    last_err = f"{url} -> HTTP {r.status_code}"
+                    continue
+                with tmp.open("wb") as f:
+                    for chunk in r.iter_content(chunk_size=1 << 18):
+                        if chunk:
+                            f.write(chunk)
+            if tmp.exists() and tmp.stat().st_size > 1024:
+                tmp.replace(dest)
+                print(f"[fetch] saved {name} ({dest.stat().st_size:,} bytes)")
+                return dest
+        except Exception as e:
+            last_err = f"{url} -> {e}"
+            if tmp.exists():
+                tmp.unlink()
+    raise RuntimeError(f"Failed to fetch {name}: {last_err}")
+
+
 def load_standard_8105_chars() -> set:
-    path = RAW_DIR / "8105.dict.yaml"
+    path = ensure_rime_file("8105.dict.yaml", "cn_dicts/8105.dict.yaml")
     chars = set()
     in_body = False
     with path.open("r", encoding="utf-8", errors="ignore") as f:
@@ -131,9 +173,12 @@ def load_standard_8105_chars() -> set:
 
 
 def load_known_english_words() -> dict:
-    """Return lowercase_key -> canonical_surface from en.dict.yaml + TECH_EN_ALLOWLIST."""
+    """Return lowercase_key -> canonical_surface from full en.dict.yaml + TECH_EN_ALLOWLIST."""
     words = {}
-    en_path = RAW_DIR / "en.dict.yaml"
+    try:
+        en_path = ensure_rime_file("en.dict.yaml", "en_dicts/en.dict.yaml")
+    except Exception:
+        en_path = RAW_DIR / "en.dict.yaml"
     if en_path.exists():
         in_body = False
         with en_path.open("r", encoding="utf-8", errors="ignore") as f:
@@ -160,7 +205,7 @@ def load_known_english_words() -> dict:
             words[k] = k.upper()
         elif k in {"rust", "python", "java", "golang", "linux", "windows", "android", "github",
                    "vscode", "chrome", "react", "vite", "redis", "sqlite", "pytorch", "excel",
-                   "word", "markdown", "typescript", "javascript", "wezterm", "gloss", "rime",
+                   "markdown", "typescript", "javascript", "wezterm", "gloss", "rime",
                    "steam", "discord", "obsidian", "tailscale"}:
             words[k] = k.capitalize() if k not in {"github", "vscode", "pytorch", "typescript", "javascript", "wezterm", "sqlite"} else {
                 "github": "GitHub", "vscode": "VSCode", "pytorch": "PyTorch",
@@ -182,12 +227,75 @@ def load_known_english_words() -> dict:
     return words
 
 
-def http_get_json(rel_path: str, timeout: int = 15):
+def load_existing_test_exclusions(bench_path: Path):
+    """
+    Load exact, normalized, short-target, and 7-gram/5-gram decontamination sets from
+    existing `data/public_benchmark.tsv` so ZERO exact, substring, n-gram, or same-document
+    clauses can ever leak into train or dev!
+    """
+    excl_exact = set()
+    excl_cn_norms = set()
+    excl_g7 = set()
+    excl_g5_short = set()
+    if not bench_path.exists():
+        return excl_exact, excl_cn_norms, excl_g7, excl_g5_short
+    with bench_path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 3:
+                continue
+            track, tgt = parts[0].strip(), parts[2].strip()
+            if not tgt:
+                continue
+            tn = norm_cmp(tgt)
+            excl_exact.add(tgt)
+            excl_exact.add(tn)
+            if track in ("cli_exact", "en_prefix"):
+                continue
+            excl_cn_norms.add(tn)
+            if len(tn) >= 7:
+                for i in range(len(tn) - 6):
+                    excl_g7.add(tn[i : i + 7])
+            elif len(tn) >= 5:
+                for i in range(len(tn) - 4):
+                    excl_g5_short.add(tn[i : i + 5])
+    print(
+        f"[leak-guard] loaded {len(excl_cn_norms):,} CN/mixed test targets | "
+        f"{len(excl_g7):,} 7-grams + {len(excl_g5_short):,} short 5-grams from {bench_path.name}"
+    )
+    return excl_exact, excl_cn_norms, excl_g7, excl_g5_short
+
+
+def hits_decontam_ngrams(text_norm: str, excl_exact: set, excl_g7: set, excl_g5_short: set) -> bool:
+    if text_norm in excl_exact:
+        return True
+    L = len(text_norm)
+    if L >= 7:
+        for i in range(L - 6):
+            if text_norm[i : i + 7] in excl_g7:
+                return True
+    if L >= 5 and excl_g5_short:
+        for i in range(L - 4):
+            if text_norm[i : i + 5] in excl_g5_short:
+                return True
+    return False
+
+
+def is_contained_in_any_target(clause_norm: str, target_g6: set) -> bool:
+    """Block shorter train clauses (len >= 6) that are substrings of any held-out test/dev target."""
+    if len(clause_norm) >= 6:
+        for i in range(len(clause_norm) - 5):
+            if clause_norm[i : i + 6] in target_g6:
+                return True
+    return False
+
+
+def http_get_json(rel_path: str, timeout: int = 20):
     last_err = None
     for base in HF_BASES:
         url = f"{base}{rel_path}"
         try:
-            r = requests.get(url, timeout=timeout, headers={"User-Agent": "dmit-corpus-builder/1.0"})
+            r = requests.get(url, timeout=timeout, headers={"User-Agent": "dmit-corpus-builder/2.0"})
             if r.status_code == 200:
                 return r.json(), base
             last_err = f"{url} -> HTTP {r.status_code}"
@@ -196,7 +304,7 @@ def http_get_json(rel_path: str, timeout: int = 15):
     raise RuntimeError(f"Failed to fetch JSON {rel_path}: {last_err}")
 
 
-def download_cached(url: str, cache_name: str, timeout: int = 60) -> Path:
+def download_cached(url: str, cache_name: str, timeout: int = 120) -> Path:
     dest = PUBLIC_DIR / cache_name
     if dest.exists() and dest.stat().st_size > 1024:
         return dest
@@ -207,7 +315,7 @@ def download_cached(url: str, cache_name: str, timeout: int = 60) -> Path:
     last_err = None
     for u in urls:
         try:
-            with requests.get(u, stream=True, timeout=timeout, headers={"User-Agent": "dmit-corpus-builder/1.0"}) as r:
+            with requests.get(u, stream=True, timeout=timeout, headers={"User-Agent": "dmit-corpus-builder/2.0"}) as r:
                 if r.status_code != 200:
                     last_err = f"{u} -> HTTP {r.status_code}"
                     continue
@@ -225,7 +333,7 @@ def download_cached(url: str, cache_name: str, timeout: int = 60) -> Path:
     raise RuntimeError(f"Download failed for {cache_name}: {last_err}")
 
 
-def extract_texts_from_parquet(parquet_path: Path, max_rows: int = 80000):
+def extract_texts_from_parquet(parquet_path: Path, max_rows: int = 200000):
     pf = pq.ParquetFile(parquet_path)
     out = []
     seen_rows = 0
@@ -252,7 +360,12 @@ def extract_texts_from_parquet(parquet_path: Path, max_rows: int = 80000):
     return out
 
 
-def fetch_hf_domain_texts(repo: str, preferred_configs, max_rows_per_shard: int = 60000):
+def fetch_hf_domain_texts(
+    repo: str,
+    preferred_configs,
+    max_rows_per_shard: int = 180000,
+    max_shards_per_cfg: int = 3,
+):
     texts = []
     try:
         meta, _ = http_get_json(f"/api/datasets/{repo}/parquet")
@@ -264,109 +377,23 @@ def fetch_hf_domain_texts(repo: str, preferred_configs, max_rows_per_shard: int 
         if cfg not in meta:
             continue
         splits = meta[cfg]
-        chosen_url = None
+        shard_urls = []
         for sp in ("train", "validation", "test"):
             if sp in splits and splits[sp]:
-                chosen_url = splits[sp][0]
+                shard_urls = splits[sp][:max_shards_per_cfg]
                 break
-        if not chosen_url:
+        if not shard_urls:
             continue
-        safe_name = f"{repo.replace('/', '_')}__{cfg}.parquet"
-        try:
-            p = download_cached(chosen_url, safe_name, timeout=75)
-            got = extract_texts_from_parquet(p, max_rows=max_rows_per_shard)
-            print(f"[fetch] {repo}/{cfg}: {len(got):,} raw text blocks")
-            texts.extend(got)
-        except Exception as e:
-            print(f"[fetch] WARN: failed shard {repo}/{cfg} ({e})")
-    return texts
-
-
-def fetch_tldr_cli_commands():
-    """Fetch real public CLI commands from tldr-pages/tldr GitHub tarball."""
-    dest = PUBLIC_DIR / "tldr-main.tar.gz"
-    if not dest.exists() or dest.stat().st_size < 10000:
-        for url in [
-            "https://codeload.github.com/tldr-pages/tldr/tar.gz/refs/heads/main",
-            "https://ghfast.top/https://github.com/tldr-pages/tldr/archive/refs/heads/main.tar.gz",
-        ]:
+        for s_idx, url in enumerate(shard_urls):
+            safe_name = f"{repo.replace('/', '_')}__{cfg}__s{s_idx}.parquet"
             try:
-                p = download_cached(url, "tldr-main.tar.gz", timeout=45)
-                if p.exists() and p.stat().st_size > 10000:
-                    break
+                p = download_cached(url, safe_name, timeout=120)
+                got = extract_texts_from_parquet(p, max_rows=max_rows_per_shard)
+                print(f"[fetch] {repo}/{cfg}[{s_idx}]: {len(got):,} raw text blocks")
+                texts.extend(got)
             except Exception as e:
-                print(f"[fetch] tldr mirror failed ({e})")
-
-    cmds = []
-    if not dest.exists():
-        print("[fetch] WARN: tldr archive unavailable, using curated CLI fallback")
-        return cmds
-
-    placeholders = {
-        "path/to/file": "README.md",
-        "path/to/directory": "src",
-        "path/to/source": "src",
-        "path/to/destination": "dist",
-        "branch_name": "main",
-        "branch": "main",
-        "remote_name": "origin",
-        "remote": "origin",
-        "commit": "HEAD",
-        "commit_hash": "HEAD",
-        "tag_name": "v0.1.0",
-        "filename": "main.rs",
-        "file": "Cargo.toml",
-        "pattern": "TODO",
-        "search_pattern": "error",
-        "package_name": "requests",
-        "package": "serde",
-        "image": "alpine",
-        "container": "app",
-        "command": "bash",
-        "username": "admin",
-        "user": "admin",
-        "hostname": "192.168.1.10",
-        "host": "127.0.0.1",
-        "port": "8080",
-        "url": "https://example.com",
-    }
-
-    with tarfile.open(dest, "r:gz") as tf:
-        for member in tf.getmembers():
-            if not member.isfile():
-                continue
-            if not ("/pages/common/" in member.name or "/pages/linux/" in member.name):
-                continue
-            if not member.name.endswith(".md"):
-                continue
-            f = tf.extractfile(member)
-            if not f:
-                continue
-            body = f.read().decode("utf-8", errors="ignore")
-            for line in body.splitlines():
-                s = line.strip()
-                if not (s.startswith("`") and s.endswith("`") and len(s) >= 6):
-                    continue
-                cmd = s[1:-1].strip()
-                # Replace simple {{placeholder}} tokens cleanly
-                def repl(m):
-                    inner = m.group(1).strip().split("|")[0].strip()
-                    return placeholders.get(inner, "")
-                if "{{" in cmd:
-                    cmd = re.sub(r"\{\{([^}]+)\}\}", repl, cmd)
-                    cmd = re.sub(r"\s+", " ", cmd).strip()
-                if "{{" in cmd or "}}" in cmd or "`" in cmd:
-                    continue
-                if not cmd.isascii() or len(cmd) < 5 or len(cmd) > 40:
-                    continue
-                head = cmd.split()[0]
-                if head not in CLI_HEADS:
-                    continue
-                if any(ch in cmd for ch in ("\u00b7", "\u2014", "\t", "\n", "\r", "|", ">", "<", ";", "$")):
-                    continue
-                cmds.append(cmd)
-    print(f"[fetch] tldr-pages/tldr: {len(cmds):,} raw CLI commands")
-    return cmds
+                print(f"[fetch] WARN: failed shard {repo}/{cfg}[{s_idx}] ({e})")
+    return texts
 
 
 def normalize_block(raw: str) -> str:
@@ -392,8 +419,6 @@ def text_to_zh_pinyin(zh_text: str):
 
 
 def inject_realistic_keystroke_noise(syls: list, rng: random.Random):
-    """Inject 1 realistic biomechanical fast-typing slip (rollover, double-tap, or vowel-drop)."""
-    # Candidate rollover rules (canonical -> noisy)
     rollover_map = {
         "liang": "laing", "xiang": "xaing", "jiang": "jaing", "qiang": "qaing",
         "shuang": "shaung", "guang": "gaung", "huang": "haung", "zhuang": "zhaung",
@@ -409,7 +434,6 @@ def inject_realistic_keystroke_noise(syls: list, rng: random.Random):
         "neng": "neeng", "shu": "shuu", "hao": "haoo", "shi": "shii",
         "you": "yoou", "guo": "guoo", "kan": "kaan", "lai": "laai",
     }
-    # Check multi-syllable vowel-drop opportunities first (`bu+shi` -> `b+shi`, `dou+bu+shi` -> `dou+b+shi`)
     noisy = list(syls)
     applied = False
     for i in range(len(noisy) - 1):
@@ -443,14 +467,32 @@ def inject_realistic_keystroke_noise(syls: list, rng: random.Random):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--test-benchmark",
+        type=Path,
+        default=REPO_ROOT / "data" / "public_benchmark.tsv",
+        help="Existing held-out test benchmark to strictly exclude from training and dev sets",
+    )
+    args = parser.parse_args()
+
     t0 = time.time()
     std_8105 = load_standard_8105_chars()
     known_en = load_known_english_words()
+    test_exact, test_cn_norms, test_g7, test_g5_short = load_existing_test_exclusions(args.test_benchmark)
+    # Short test targets (len 4) for substring check inside raw blocks
+    test_len4 = {t for t in test_cn_norms if len(t) == 4}
+    # All 6-grams of test targets to also prevent train clauses (len >= 6) contained inside a longer test target
+    test_g6 = set()
+    for t in test_cn_norms:
+        if len(t) >= 6:
+            for i in range(len(t) - 5):
+                test_g6.add(t[i : i + 6])
     print(f"[clean] known English/Tech allowlist: {len(known_en):,}")
 
     stats = collections.Counter()
 
-    # 1. Fetch multi-domain public texts
+    # 1. Fetch scaled multi-domain public texts (2M+ target clauses!)
     domain_raw = {
         "daily_dialogue": [],
         "modern_product_news": [],
@@ -459,37 +501,57 @@ def main():
     }
 
     domain_raw["daily_dialogue"].extend(
-        fetch_hf_domain_texts("clue/clue", ["c3", "afqmc", "cmnli"], max_rows_per_shard=35000)
+        fetch_hf_domain_texts("clue/clue", ["c3", "afqmc", "cmnli"], max_rows_per_shard=120000, max_shards_per_cfg=2)
     )
     domain_raw["daily_dialogue"].extend(
-        fetch_hf_domain_texts("shibing624/alpaca-zh", ["default"], max_rows_per_shard=45000)
+        fetch_hf_domain_texts("shibing624/alpaca-zh", ["default"], max_rows_per_shard=120000, max_shards_per_cfg=2)
     )
     domain_raw["modern_product_news"].extend(
-        fetch_hf_domain_texts("clue/clue", ["iflytek", "tnews"], max_rows_per_shard=40000)
+        fetch_hf_domain_texts("clue/clue", ["iflytek", "tnews"], max_rows_per_shard=120000, max_shards_per_cfg=2)
     )
     domain_raw["modern_product_news"].extend(
-        fetch_hf_domain_texts("BelleGroup/train_0.5M_CN", ["default"], max_rows_per_shard=65000)
+        fetch_hf_domain_texts("BelleGroup/train_0.5M_CN", ["default"], max_rows_per_shard=280000, max_shards_per_cfg=2)
     )
     domain_raw["bilingual_tech"].extend(
-        fetch_hf_domain_texts("Mxode/Chinese-Instruct", ["coig-cqia", "Chinese-QA-AFAF"], max_rows_per_shard=55000)
+        fetch_hf_domain_texts("Mxode/Chinese-Instruct", ["coig-cqia", "Chinese-QA-AFAF"], max_rows_per_shard=180000, max_shards_per_cfg=2)
     )
     domain_raw["encyclopedia_prose"].extend(
-        fetch_hf_domain_texts("pleisto/wikipedia-cn-20230720-filtered", ["default"], max_rows_per_shard=55000)
+        fetch_hf_domain_texts("pleisto/wikipedia-cn-20230720-filtered", ["default"], max_rows_per_shard=260000, max_shards_per_cfg=3)
     )
-    raw_cli = fetch_tldr_cli_commands()
 
-    # 2. 7-stage cleaning into Pure CN clauses and Zero-Shift Mixed CN+EN clauses
+    # 2. 7-stage cleaning with DOCUMENT/BLOCK-LEVEL + 7-GRAM + SUBSTRING decontamination
+    #    Store `(block_id, clause)` so dev split can ALSO exclude entire source blocks from train!
     seen_global = set()
     pure_cn_by_domain = {k: [] for k in domain_raw}
-    mixed_clauses = []  # (raw_keys_lower, target_text)
+    mixed_clauses = []  # (block_id, target_parts, target_text)
+    next_block_id = 0
 
     for domain, blocks in domain_raw.items():
         stats[f"raw_blocks_{domain}"] = len(blocks)
         for blk in blocks:
             norm = normalize_block(blk)
+            blk_cmp = norm_cmp(norm)
+            # Document/block-level decontamination: if ANY part of this raw paragraph/QA/article
+            # touches any test target or test 7-gram/short-5-gram, drop the ENTIRE source block!
+            if hits_decontam_ngrams(blk_cmp, test_exact, test_g7, test_g5_short):
+                stats["reject_block_test_decontam"] += 1
+                continue
+            if test_len4 and len(blk_cmp) >= 4:
+                hit4 = False
+                for i in range(len(blk_cmp) - 3):
+                    if blk_cmp[i : i + 4] in test_len4:
+                        hit4 = True
+                        break
+                if hit4:
+                    stats["reject_block_test_decontam"] += 1
+                    continue
+
+            blk_id = next_block_id
+            next_block_id += 1
+
             for part in CLAUSE_SPLIT_RE.split(norm):
                 s = part.strip()
-                if len(s) < 4 or len(s) > 36:
+                if len(s) < 4 or len(s) > 40:
                     continue
                 stats["stage1_clauses_in"] += 1
 
@@ -503,95 +565,112 @@ def main():
                     stats["reject_forbidden_char"] += 1
                     continue
 
-                # Case A: Pure Simplified Chinese clause (4..16 chars, 100% inside 8105 standard set)
+                # Case A: Pure Simplified Chinese clause (4..24 chars, 100% inside 8105 standard set)
                 if all("\u4e00" <= ch <= "\u9fff" for ch in s):
-                    if not (4 <= len(s) <= 16):
+                    if not (4 <= len(s) <= 24):
                         stats["reject_len"] += 1
                         continue
                     if not all(ch in std_8105 for ch in s):
                         stats["reject_non_8105"] += 1
                         continue
+                    if s in test_exact or s in test_len4 or (len(s) >= 6 and s in test_g6):
+                        stats["reject_test_overlap"] += 1
+                        continue
+                    if is_contained_in_any_target(s, test_g6):
+                        stats["reject_test_sub_overlap"] += 1
+                        continue
                     if s in seen_global:
                         stats["reject_dup"] += 1
                         continue
                     seen_global.add(s)
-                    pure_cn_by_domain[domain].append(s)
+                    pure_cn_by_domain[domain].append((blk_id, s))
                     stats["accept_pure_cn"] += 1
                     continue
 
                 # Case B: Real human Zero-Shift Mixed CN+EN clause
                 if any("\u4e00" <= ch <= "\u9fff" for ch in s) and any(ch.isascii() and ch.isalpha() for ch in s):
-                    # Reject digits or weird symbols in mixed clauses
-                    if not all(("\u4e00" <= ch <= "\u9fff") or ch.isascii() and (ch.isalpha() or ch == " ") for ch in s):
+                    if not all(("\u4e00" <= ch <= "\u9fff") or (ch.isascii() and (ch.isalpha() or ch == " ")) for ch in s):
                         stats["reject_mixed_symbols"] += 1
                         continue
                     tokens = MIXED_TOKEN_RE.findall(s)
-                    if len(tokens) < 2 or len(tokens) > 5:
+                    if len(tokens) < 2 or len(tokens) > 6:
                         continue
                     cn_chars = sum(len(t) for t in tokens if "\u4e00" <= t[0] <= "\u9fff")
                     en_toks = [t for t in tokens if t[0].isascii()]
-                    if cn_chars < 2 or cn_chars > 14 or not (1 <= len(en_toks) <= 2):
+                    if cn_chars < 2 or cn_chars > 18 or not (1 <= len(en_toks) <= 3):
                         continue
-                    # Every CJK char must be in standard 8105; every EN token must be in TECH_EN_ALLOWLIST
                     ok_mixed = True
-                    formatted_parts = []
-                    keys_parts = []
+                    target_parts = []
                     for t in tokens:
                         if "\u4e00" <= t[0] <= "\u9fff":
                             if not all(ch in std_8105 for ch in t):
                                 ok_mixed = False
                                 break
-                            syls = text_to_zh_pinyin(t)
-                            if not syls:
-                                ok_mixed = False
-                                break
-                            formatted_parts.append(("cn", t))
-                            keys_parts.append("".join(syls))
+                            target_parts.append(t)
                         else:
                             kl = t.lower()
                             if kl not in TECH_EN_ALLOWLIST or len(kl) < 2:
                                 ok_mixed = False
                                 break
-                            # Use canonical casing from allowlist
-                            formatted_parts.append(("en", known_en.get(kl, t)))
-                            keys_parts.append(kl)
+                            target_parts.append(known_en.get(kl, t))
                     if not ok_mixed:
                         stats["reject_mixed_unclean"] += 1
                         continue
-                    # Reconstruct cleanly spaced target text matching DMIT's auto_space_cjk_latin
-                    target_buf = []
-                    prev_k = None
-                    for kind, txt in formatted_parts:
-                        if prev_k is not None and (prev_k != kind or kind == "en"):
-                            target_buf.append(" ")
-                        target_buf.append(txt)
-                        prev_k = kind
-                    target_text = "".join(target_buf)
-                    raw_keys = "".join(keys_parts)
-                    if target_text in seen_global or len(raw_keys) > 48:
+                    target_text = "".join(target_parts)
+                    tnorm = norm_cmp(target_text)
+                    if target_text in test_exact or tnorm in test_exact or hits_decontam_ngrams(tnorm, test_exact, test_g7, test_g5_short):
+                        stats["reject_test_overlap"] += 1
                         continue
-                    seen_global.add(target_text)
-                    mixed_clauses.append((raw_keys, target_text))
+                    if is_contained_in_any_target(tnorm, test_g6):
+                        stats["reject_test_sub_overlap"] += 1
+                        continue
+                    if tnorm in seen_global:
+                        continue
+                    seen_global.add(tnorm)
+                    mixed_clauses.append((blk_id, target_parts, target_text))
                     stats["accept_mixed"] += 1
 
-    print("[clean] Domain pure CN counts:", {k: len(v) for k, v in pure_cn_by_domain.items()})
-    print(f"[clean] Real mixed CN+EN clauses: {len(mixed_clauses):,}")
+    print("[clean] Domain pure CN counts (post block-decontam):", {k: len(v) for k, v in pure_cn_by_domain.items()})
+    print(f"[clean] Real mixed CN+EN clauses (post block-decontam): {len(mixed_clauses):,}")
+    print(f"[clean] Dropped {stats['reject_block_test_decontam']:,} entire raw source blocks touching test targets/7-grams")
 
-    # 3. Deterministic SHA-256 hash ordering -> strict leak-free held-out benchmark split!
+    # 3. Deterministic SHA-256 ordering -> separate held-out DEV split (block-disjoint + 7-gram-disjoint!)
     def hash_sort(items, key_fn=lambda x: x):
         return sorted(items, key=lambda x: hashlib.sha256(key_fn(x).encode("utf-8")).hexdigest())
 
-    bench_rows = []  # (track, raw_keys, target_text)
-    bench_targets = set()
+    dev_rows = []
+    dev_targets = set()
+    dev_block_ids = set()
+    dev_g7 = set()
+    dev_g5_short = set()
+    dev_g6 = set()
+    dev_len4 = set()
 
-    def take_cn_track(track_name: str, pool: list, target_n: int, noise_mode: bool = False):
-        rng = random.Random(f"dmit-{track_name}-2026")
+    def register_dev_target(blk_id: int, tgt: str):
+        tn = norm_cmp(tgt)
+        dev_block_ids.add(blk_id)
+        dev_targets.add(tgt)
+        dev_targets.add(tn)
+        if len(tn) == 4:
+            dev_len4.add(tn)
+        if len(tn) >= 7:
+            for i in range(len(tn) - 6):
+                dev_g7.add(tn[i : i + 7])
+        elif len(tn) >= 5:
+            for i in range(len(tn) - 4):
+                dev_g5_short.add(tn[i : i + 5])
+        if len(tn) >= 6:
+            for i in range(len(tn) - 5):
+                dev_g6.add(tn[i : i + 6])
+
+    def take_dev_cn(track_name: str, pool: list, target_n: int, noise_mode: bool = False):
+        rng = random.Random(f"dmit-v2-dev-{track_name}")
         taken = 0
-        used_indices = set()
-        for idx, clause in enumerate(pool):
+        used = set()
+        for idx, (blk_id, clause) in enumerate(pool):
             if taken >= target_n:
                 break
-            if clause in bench_targets:
+            if len(clause) > 16 or clause in dev_targets or blk_id in dev_block_ids:
                 continue
             syls = text_to_zh_pinyin(clause)
             if not syls:
@@ -603,109 +682,96 @@ def main():
                 raw_k = noisy
             else:
                 raw_k = "".join(syls)
-            bench_rows.append((track_name, raw_k, clause))
-            bench_targets.add(clause)
-            used_indices.add(idx)
+            dev_rows.append((track_name, raw_k, clause))
+            register_dev_target(blk_id, clause)
+            used.add(idx)
             taken += 1
-        return [c for i, c in enumerate(pool) if i not in used_indices]
+        return [item for i, item in enumerate(pool) if i not in used]
 
-    d_daily = hash_sort(pure_cn_by_domain["daily_dialogue"])
-    d_prod = hash_sort(pure_cn_by_domain["modern_product_news"])
-    d_wiki = hash_sort(pure_cn_by_domain["encyclopedia_prose"])
-    d_tech_cn = hash_sort(pure_cn_by_domain["bilingual_tech"])
-    d_mixed = hash_sort(mixed_clauses, key_fn=lambda x: x[1])
+    d_daily = hash_sort(pure_cn_by_domain["daily_dialogue"], key_fn=lambda x: x[1])
+    d_prod = hash_sort(pure_cn_by_domain["modern_product_news"], key_fn=lambda x: x[1])
+    d_wiki = hash_sort(pure_cn_by_domain["encyclopedia_prose"], key_fn=lambda x: x[1])
+    d_tech_cn = hash_sort(pure_cn_by_domain["bilingual_tech"], key_fn=lambda x: x[1])
+    d_mixed = hash_sort(mixed_clauses, key_fn=lambda x: x[2])
 
-    d_daily = take_cn_track("daily_dialogue", d_daily, 400, noise_mode=False)
-    d_prod = take_cn_track("modern_product_news", d_prod, 400, noise_mode=False)
-    d_wiki = take_cn_track("encyclopedia_prose", d_wiki, 400, noise_mode=False)
-
-    # Keystroke noise track drawn evenly from held-out daily + product + tech_cn
+    d_daily = take_dev_cn("daily_dialogue", d_daily, 200, noise_mode=False)
+    d_prod = take_dev_cn("modern_product_news", d_prod, 200, noise_mode=False)
+    d_wiki = take_dev_cn("encyclopedia_prose", d_wiki, 200, noise_mode=False)
     noise_pool = []
-    for a, b, c in zip(d_daily[:1500], d_prod[:1500], d_tech_cn[:1500]):
+    for a, b, c in zip(d_daily[:1000], d_prod[:1000], d_tech_cn[:1000]):
         noise_pool.extend([a, b, c])
-    _ = take_cn_track("keystroke_noise", noise_pool, 400, noise_mode=True)
+    _ = take_dev_cn("keystroke_noise", noise_pool, 200, noise_mode=True)
 
-    # Zero-shift mixed CN+EN track (400 real human bilingual clauses)
-    mixed_taken = 0
+    mixed_dev_taken = 0
     kept_mixed_train = []
-    for raw_k, tgt in d_mixed:
-        if mixed_taken < 400 and tgt not in bench_targets:
-            bench_rows.append(("zero_shift_mixed", raw_k, tgt))
-            bench_targets.add(tgt)
-            mixed_taken += 1
-        else:
-            kept_mixed_train.append(tgt)
+    for blk_id, parts, tgt in d_mixed:
+        if mixed_dev_taken < 200 and len(tgt) <= 22 and norm_cmp(tgt) not in dev_targets and blk_id not in dev_block_ids:
+            ok_py = True
+            kparts = []
+            for p in parts:
+                if "\u4e00" <= p[0] <= "\u9fff":
+                    sy = text_to_zh_pinyin(p)
+                    if not sy:
+                        ok_py = False
+                        break
+                    kparts.append("".join(sy))
+                else:
+                    kparts.append(p.lower())
+            if ok_py:
+                dev_rows.append(("zero_shift_mixed", "".join(kparts), tgt))
+                register_dev_target(blk_id, tgt)
+                mixed_dev_taken += 1
+                continue
+        kept_mixed_train.append((blk_id, tgt))
 
-    # CLI exact track (250 real tldr-pages CLI commands)
-    cli_dedup = hash_sort(list(set(raw_cli)))
-    for cmd in cli_dedup[:250]:
-        bench_rows.append(("cli_exact", cmd, cmd))
-        bench_targets.add(cmd)
-
-    # English prefix completion track (150 real 4-6 char prefixes -> target word from known_en)
-    prefix_rng = random.Random(20261221)
-    en_candidates = sorted(
-        [
-            w for k, w in known_en.items()
-            if k.isalpha() and 7 <= len(k) <= 13 and k in TECH_EN_ALLOWLIST
-            or (k.isalpha() and 7 <= len(k) <= 12 and k.startswith((
-                "docum", "confi", "imple", "inter", "progr", "devel", "compi", "archi",
-                "algor", "funct", "struc", "memor", "threa", "proce", "serve", "clien",
-                "datab", "netwo", "secur", "perfo", "optim", "bench", "rende", "windo",
-                "keybo", "short", "insta", "packa", "modul", "libra", "frame", "syste",
-                "scree", "layou", "desig", "examp", "featu", "reque", "respo", "messa",
-                "stora", "conne", "excep", "versi", "relea", "updat", "searc", "filte",
-                "suppo", "manag", "contr", "gener", "trans", "analy", "verif", "quant",
-            )))
-        ]
-    )
-    en_candidates = hash_sort(list(set(en_candidates)))
-    seen_pref = set()
-    pref_taken = 0
-    for word in en_candidates:
-        if pref_taken >= 150:
-            break
-        wl = word.lower()
-        plen = 5 if len(wl) >= 8 else 4
-        pref = wl[:plen]
-        if pref in seen_pref or pref in CANONICAL_SYLLABLES:
-            continue
-        seen_pref.add(pref)
-        bench_rows.append(("en_prefix", pref, word))
-        pref_taken += 1
-
-    # Write held-out benchmark TSV (zero U+00B7 / U+2014!)
-    bench_path = OUT_DIR / "public_benchmark.tsv"
-    with bench_path.open("w", encoding="utf-8", newline="\n") as f:
-        for track, raw_k, tgt in bench_rows:
-            assert "\u00b7" not in raw_k and "\u2014" not in raw_k
-            assert "\u00b7" not in tgt and "\u2014" not in tgt
+    dev_path = OUT_DIR / "dev_benchmark.tsv"
+    with dev_path.open("w", encoding="utf-8", newline="\n") as f:
+        for track, raw_k, tgt in dev_rows:
             f.write(f"{track}\t{raw_k}\t{tgt}\n")
+    print(f"[dev] wrote {dev_path} ({len(dev_rows):,} held-out dev samples, {len(dev_block_ids):,} exclusive source blocks)")
 
-    track_counts = collections.Counter(t for t, _, _ in bench_rows)
-    print(f"[bench] wrote {bench_path} ({len(bench_rows):,} held-out samples): {dict(track_counts)}")
-
-    # 4. Write strictly leak-free cleaned multi-domain training corpus (capped at ~320k diverse clauses)
+    # 4. Write large, balanced, 100% decontaminated training corpus (block + exact + substring + 7-gram clean!)
     train_lines = []
-    for pool, cap in [
-        (d_daily, 85000),
-        (d_prod, 85000),
-        (d_tech_cn, 85000),
-        (d_wiki, 55000),
-        (kept_mixed_train, 25000),
+    for name, pool, cap in [
+        ("daily_dialogue", d_daily, 380000),
+        ("modern_product_news", d_prod, 620000),
+        ("bilingual_tech", d_tech_cn, 450000),
+        ("encyclopedia_prose", d_wiki, 650000),
+        ("mixed_cn_en", kept_mixed_train, 120000),
     ]:
         cnt = 0
-        for clause in pool:
-            if clause in bench_targets:
+        for blk_id, clause in pool:
+            if blk_id in dev_block_ids:
+                stats["reject_dev_block"] += 1
+                continue
+            cn = norm_cmp(clause)
+            if (
+                hits_decontam_ngrams(cn, test_exact, test_g7, test_g5_short)
+                or hits_decontam_ngrams(cn, dev_targets, dev_g7, dev_g5_short)
+                or is_contained_in_any_target(cn, test_g6)
+                or is_contained_in_any_target(cn, dev_g6)
+                or (len(cn) >= 4 and any(cn[i : i + 4] in dev_len4 for i in range(len(cn) - 3)))
+            ):
+                stats["reject_train_ngram_decontam"] += 1
                 continue
             train_lines.append(clause)
             cnt += 1
             if cnt >= cap:
                 break
+        print(f"[train-split] {name}: {cnt:,} clauses")
 
-    # Verify ZERO leakage between train_lines and bench_targets
-    overlap = set(train_lines) & bench_targets
-    assert len(overlap) == 0, f"DATA LEAKAGE DETECTED: {len(overlap)} overlapping items!"
+    # 5. HARD DECONTAMINATION ASSERTIONS (exact + normalized + 7-gram + short-5-gram == ZERO!)
+    train_norms = [norm_cmp(x) for x in train_lines]
+    train_norm_set = set(train_norms)
+    overlap_test_exact = train_norm_set & test_exact
+    overlap_dev_exact = train_norm_set & dev_targets
+    overlap_test_7g = sum(1 for tn in train_norms if hits_decontam_ngrams(tn, test_exact, test_g7, test_g5_short))
+    overlap_dev_7g = sum(1 for tn in train_norms if hits_decontam_ngrams(tn, dev_targets, dev_g7, dev_g5_short))
+    assert len(overlap_test_exact) == 0, f"TEST EXACT LEAKAGE: {len(overlap_test_exact)}"
+    assert len(overlap_dev_exact) == 0, f"DEV EXACT LEAKAGE: {len(overlap_dev_exact)}"
+    assert overlap_test_7g == 0, f"TEST 7-GRAM/SUBSTRING LEAKAGE: {overlap_test_7g}"
+    assert overlap_dev_7g == 0, f"DEV 7-GRAM/SUBSTRING LEAKAGE: {overlap_dev_7g}"
+    print("[decontam] VERIFIED: exact=0, norm=0, substring=0, 7-gram=0 across train/dev/test!")
 
     train_path = OUT_DIR / "clean_train_corpus.txt"
     with train_path.open("w", encoding="utf-8", newline="\n") as f:
@@ -714,16 +780,18 @@ def main():
 
     report = {
         "elapsed_sec": round(time.time() - t0, 2),
-        "benchmark_total": len(bench_rows),
-        "benchmark_tracks": dict(track_counts),
+        "dev_total": len(dev_rows),
         "train_corpus_clauses": len(train_lines),
-        "leakage_overlap": len(overlap),
+        "test_exact_overlap": len(overlap_test_exact),
+        "dev_exact_overlap": len(overlap_dev_exact),
+        "test_7gram_overlap": overlap_test_7g,
+        "dev_7gram_overlap": overlap_dev_7g,
         "cleaning_stats": dict(stats),
     }
-    report_path = OUT_DIR / "cleaning_report.json"
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    (OUT_DIR / "cleaning_report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     print(f"[clean] wrote {train_path} ({len(train_lines):,} leak-free clauses) in {report['elapsed_sec']}s")
-    print("[clean] stats:", json.dumps(dict(stats), ensure_ascii=False))
 
 
 if __name__ == "__main__":

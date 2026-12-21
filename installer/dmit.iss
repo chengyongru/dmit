@@ -1,6 +1,6 @@
 #define MyAppName "DMIT"
 #define MyAppFullName "DMIT - Don't Make Me Input Twice"
-#define MyAppVersion "0.1.0-alpha.2"
+#define MyAppVersion "0.1.0-alpha.3"
 #define MyAppPublisher "chengyongru"
 #define MyAppURL "https://github.com/chengyongru/dmit"
 
@@ -28,9 +28,13 @@ UninstallDisplayName={#MyAppFullName}
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Dirs]
+Name: "{commonappdata}\DMIT"
+
 [Files]
 Source: "..\target\release\dmit_tsf.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "..\target\release\dmit-workbench.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\dmit-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\data\dmit_lexicon.bin"; DestDir: "{app}\data"; Flags: ignoreversion
 Source: "..\data\dmit_microlm_int8.bin"; DestDir: "{app}\data"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -44,6 +48,8 @@ Name: "{group}\Uninstall DMIT"; Filename: "{uninstallexe}"
 [Run]
 ; Grant ALL APPLICATION PACKAGES (UWP / Windows 11 Terminal / Notepad) read & execute access
 Filename: "{sys}\icacls.exe"; Parameters: """{app}"" /grant ""*S-1-15-2-1:(OI)(CI)(RX)"" /T /Q"; Flags: runhidden waituntilterminated
+; Grant Authenticated Users Modify and ALL APPLICATION PACKAGES (UWP) Read & Execute on C:\ProgramData\DMIT for mode IPC
+Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\DMIT"" /grant ""*S-1-5-11:(OI)(CI)(M)"" /grant ""*S-1-15-2-1:(OI)(CI)(RX)"" /Q"; Flags: runhidden waituntilterminated
 ; Register 64-bit Windows 11 TSF Text Input Processor
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\dmit_tsf.dll"""; Flags: runhidden waituntilterminated
 ; Optional quick launch of the typing testbed right after install

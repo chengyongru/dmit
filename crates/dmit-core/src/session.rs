@@ -1,27 +1,38 @@
 //! Stateful keystroke session: zero-intercept passthrough for code/CLI starts,
-//! context-smart punctuation (`3.14` vs `你好。`), 1-key Undo / In-Place Re-decode (`Ctrl + ;`),
-//! and personal frequency learning.
+//! 5-per-page candidate pagination (`PageUp`/`PageDown`/`-`/`=`/`Shift+Tab`),
+//! context-smart paired punctuation (`3.14` vs `你好。`, `“...”`, `（...）`, `、` `《》` `【】`),
+//! 1-key Undo / In-Place Re-decode (`Ctrl + ;`), and cross-app persistent personal learning.
 
 use crate::decoder::{Candidate, DecodeConfig, Decoder, SegKind};
 use crate::lexicon::{Lexicon, TOK_BOS};
 use crate::microlm::MicroLm;
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+
+pub const PAGE_SIZE: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyInput {
     Char(char),
+    /// Physical Numpad digit (`0..=9`): never hijacks 1-5 candidate selection.
+    LiteralDigit(char),
     Space,
     Enter,
     Backspace,
+    Delete,
+    Home,
+    End,
     Escape,
     Tab,
+    ShiftTab,
     Up,
     Down,
     Left,
     Right,
+    PageUp,
+    PageDown,
     /// `Ctrl + ;` - 1-key Undo / In-Place Re-decode ("后悔药")
     FlipLastCommit,
 }
@@ -72,6 +83,8 @@ impl DmitEngine {
         microlm_bytes: Option<std::borrow::Cow<'static, [u8]>>,
     ) -> Result<Self, String> {
         let lexicon = Lexicon::from_bytes(lexicon_bytes)?;
+        // Pre-warm initial-letter (简拼) index once at engine creation so keystrokes stay sub-ms.
+        lexicon.warm_abbr_index();
         let microlm = match microlm_bytes {
             Some(b) => Some(MicroLm::from_bytes(b)?),
             None => None,
@@ -108,12 +121,17 @@ pub struct DmitSession {
     preedit: String,
     candidates: Vec<Candidate>,
     selected_idx: usize,
+    last_word_tok: u16,
     context_tokens: VecDeque<u16>,
     last_kind: LastCommittedKind,
     last_commit: Option<LastCommitRecord>,
+    prev_commit_before_flip: Option<(Option<LastCommitRecord>, LastCommittedKind)>,
     user_boosts: HashMap<String, f32>,
+    history_path: Option<PathBuf>,
     last_decode_us: u64,
     quote_open: bool,
+    single_quote_open: bool,
+    cn_paren_depth: u8,
 }
 
 impl DmitSession {
@@ -124,12 +142,87 @@ impl DmitSession {
             preedit: String::new(),
             candidates: Vec::new(),
             selected_idx: 0,
+            last_word_tok: TOK_BOS,
             context_tokens: VecDeque::with_capacity(16),
             last_kind: LastCommittedKind::None,
             last_commit: None,
+            prev_commit_before_flip: None,
             user_boosts: HashMap::new(),
+            history_path: None,
             last_decode_us: 0,
             quote_open: false,
+            single_quote_open: false,
+            cn_paren_depth: 0,
+        }
+    }
+
+    /// Enable cross-app persistent personal learning under `%LOCALAPPDATA%\DMIT\user_history.tsv`
+    /// (overridable via `DMIT_USER_HISTORY_PATH`). Called by live TSF & Workbench hosts, while
+    /// keeping `DmitSession::new` hermetic for unit tests.
+    pub fn enable_persistent_history(&mut self) {
+        let path = if let Ok(p) = std::env::var("DMIT_USER_HISTORY_PATH") {
+            PathBuf::from(p)
+        } else if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            PathBuf::from(local).join("DMIT").join("user_history.tsv")
+        } else {
+            return;
+        };
+        self.load_user_history_from(&path);
+        self.history_path = Some(path);
+    }
+
+    pub fn load_user_history_from(&mut self, path: &Path) {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return;
+        };
+        for line in content.lines() {
+            let mut parts = line.split('\t');
+            let (Some(k), Some(v_str)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if let Ok(val) = v_str.parse::<f32>() {
+                if val.is_finite() {
+                    if let Some(target) = parts.next() {
+                        // Format: `raw\tboost\ttext`
+                        let full_k = format!("{k}\t{target}");
+                        self.user_boosts.insert(full_k, val.clamp(-4.0, 12.0));
+                    } else {
+                        self.user_boosts.insert(k.to_string(), val.clamp(-4.0, 8.0));
+                    }
+                }
+            }
+        }
+    }
+
+    fn persist_user_history(&self) {
+        let Some(path) = &self.history_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut items: Vec<(&String, f32)> = self
+            .user_boosts
+            .iter()
+            .map(|(k, &v)| (k, v))
+            .collect();
+        items.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+        items.truncate(2000);
+        let mut buf = String::with_capacity(items.len() * 24);
+        for (k, v) in items {
+            if let Some((raw, text)) = k.split_once('\t') {
+                buf.push_str(&format!("{raw}\t{v:.2}\t{text}\n"));
+            } else {
+                buf.push_str(&format!("{k}\t{v:.2}\n"));
+            }
+        }
+        let tmp = path.with_extension("tsv.tmp");
+        if std::fs::write(&tmp, buf.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, path).or_else(|_| {
+                let r = std::fs::write(path, buf.as_bytes());
+                let _ = std::fs::remove_file(&tmp);
+                r
+            });
         }
     }
 
@@ -156,8 +249,34 @@ impl DmitSession {
         self.selected_idx
     }
 
+    pub fn page_index(&self) -> usize {
+        self.selected_idx / PAGE_SIZE
+    }
+
+    pub fn page_count(&self) -> usize {
+        if self.candidates.is_empty() {
+            0
+        } else {
+            self.candidates.len().div_ceil(PAGE_SIZE)
+        }
+    }
+
+    pub fn page_range(&self) -> std::ops::Range<usize> {
+        let start = self.page_index() * PAGE_SIZE;
+        let end = (start + PAGE_SIZE).min(self.candidates.len());
+        start..end
+    }
+
+    pub fn selected_in_page(&self) -> usize {
+        self.selected_idx % PAGE_SIZE
+    }
+
     pub fn is_composing(&self) -> bool {
         !self.preedit.is_empty()
+    }
+
+    pub fn inline_digits_active(&self) -> bool {
+        self.buffer_wants_inline_digits()
     }
 
     pub fn last_decode_us(&self) -> u64 {
@@ -173,17 +292,119 @@ impl DmitSession {
     pub fn on_focus_change(&mut self) {
         self.reset_composition();
         self.last_kind = LastCommittedKind::None;
+        self.last_word_tok = TOK_BOS;
         self.context_tokens.clear();
+        self.quote_open = false;
+        self.single_quote_open = false;
+        self.cn_paren_depth = 0;
+        self.prev_commit_before_flip = None;
+    }
+
+    /// Passively observe an idle passthrough character (digits, uppercase, code symbols, space)
+    /// that TSF did NOT eat so smart punctuation & LM context stay accurate (fixes `你好3.14 -> 你好3。14`,
+    /// `你好TODO: -> TODO：`).
+    pub fn observe_idle_passthrough_char(&mut self, ch: char) {
+        if !self.preedit.is_empty() {
+            return;
+        }
+        if ch.is_ascii_digit() {
+            self.last_kind = LastCommittedKind::Digit;
+        } else if ch == ' ' {
+            // Keep Chinese context across a single space only if needed? No, after space in shell/code,
+            // leave context neutral unless Chinese follows.
+        } else if ch.is_ascii_uppercase()
+            || matches!(
+                ch,
+                '/' | '-' | '_' | '~' | '@' | '#' | '$' | '`' | '|' | '=' | '+' | '*' | ':'
+            )
+        {
+            self.last_kind = LastCommittedKind::AsciiWord;
+        }
+    }
+
+    /// Passively observe idle navigation / `Enter` / `Backspace` so new lines reset Chinese punctuation
+    /// state (fixes `你好<Enter>.gitignore -> 。gitignore`).
+    pub fn observe_idle_passthrough_nav(&mut self, reset_context: bool) {
+        if !self.preedit.is_empty() {
+            return;
+        }
+        self.last_kind = LastCommittedKind::None;
+        if reset_context {
+            self.last_word_tok = TOK_BOS;
+            self.context_tokens.clear();
+            self.quote_open = false;
+            self.single_quote_open = false;
+            self.cn_paren_depth = 0;
+        }
+    }
+
+    /// Exact query used by TSF `OnTestKeyDown` so `OnTestKeyDown` and `OnKeyDown` return 100%
+    /// identical `pfEaten` values for idle punctuation.
+    pub fn will_transform_idle_punct(&self, ch: char) -> bool {
+        if !self.preedit.is_empty() {
+            return false;
+        }
+        match ch {
+            '.' | ',' | ';' | ':' | '?' | '!' | '\\' | '[' | ']' | '<' | '>' | '^' | '(' => {
+                self.last_kind == LastCommittedKind::Chinese
+            }
+            ')' => self.last_kind == LastCommittedKind::Chinese || self.cn_paren_depth > 0,
+            '"' => self.last_kind == LastCommittedKind::Chinese || self.quote_open,
+            _ => false,
+        }
+    }
+
+    /// Commit a specific candidate index directly (used by mouse click on candidate pills).
+    pub fn select_candidate_index(&mut self, idx: usize) -> KeyAction {
+        if self.preedit.is_empty() || idx >= self.candidates.len() {
+            return KeyAction::PassThrough;
+        }
+        self.selected_idx = idx;
+        self.commit_selected(false)
+    }
+
+    /// Move to next candidate page (used by `PageDown`, `=`, or mouse wheel / next arrow).
+    pub fn next_page(&mut self) -> KeyAction {
+        if self.preedit.is_empty() || self.candidates.is_empty() {
+            return KeyAction::PassThrough;
+        }
+        let pages = self.page_count();
+        if pages > 1 {
+            let next_p = (self.page_index() + 1) % pages;
+            self.selected_idx = next_p * PAGE_SIZE;
+        }
+        KeyAction::UpdateUi
+    }
+
+    /// Move to previous candidate page (used by `PageUp`, `-`, or mouse wheel / prev arrow).
+    pub fn prev_page(&mut self) -> KeyAction {
+        if self.preedit.is_empty() || self.candidates.is_empty() {
+            return KeyAction::PassThrough;
+        }
+        let pages = self.page_count();
+        if pages > 1 {
+            let cur_p = self.page_index();
+            let prev_p = if cur_p == 0 { pages - 1 } else { cur_p - 1 };
+            self.selected_idx = prev_p * PAGE_SIZE;
+        }
+        KeyAction::UpdateUi
     }
 
     /// Directly decode a raw string (used by benchmarks and verification suites).
     pub fn decode_now(&mut self, raw: &str) -> Vec<Candidate> {
         let t0 = Instant::now();
         let ctx: Vec<u16> = self.context_tokens.iter().copied().collect();
-        let res = self.engine.decoder.decode(
+        let last_seg_kind = match self.last_kind {
+            LastCommittedKind::Chinese => SegKind::Chinese,
+            LastCommittedKind::AsciiWord | LastCommittedKind::Digit => SegKind::English,
+            LastCommittedKind::None => SegKind::Space,
+        };
+        let res = self.engine.decoder.decode_with_state(
             raw,
             &self.engine.lexicon,
             self.engine.microlm.as_ref(),
+            self.last_word_tok,
+            last_seg_kind,
             &ctx,
             &self.user_boosts,
             &self.config,
@@ -218,6 +439,7 @@ impl DmitSession {
 
             KeyInput::Backspace => {
                 if self.preedit.is_empty() {
+                    self.last_kind = LastCommittedKind::None;
                     KeyAction::PassThrough
                 } else {
                     self.preedit.pop();
@@ -232,7 +454,36 @@ impl DmitSession {
                 }
             }
 
-            KeyInput::Up | KeyInput::Left => {
+            KeyInput::Delete => {
+                if self.preedit.is_empty() {
+                    KeyAction::PassThrough
+                } else {
+                    // Eat Delete while composing so host text after composition is never accidentally deleted
+                    KeyAction::UpdateUi
+                }
+            }
+
+            KeyInput::Home => {
+                if self.preedit.is_empty() {
+                    KeyAction::PassThrough
+                } else {
+                    self.selected_idx = 0;
+                    KeyAction::UpdateUi
+                }
+            }
+
+            KeyInput::End => {
+                if self.preedit.is_empty() {
+                    KeyAction::PassThrough
+                } else {
+                    if !self.candidates.is_empty() {
+                        self.selected_idx = self.candidates.len() - 1;
+                    }
+                    KeyAction::UpdateUi
+                }
+            }
+
+            KeyInput::Up | KeyInput::Left | KeyInput::ShiftTab => {
                 if self.preedit.is_empty() {
                     KeyAction::PassThrough
                 } else {
@@ -258,10 +509,12 @@ impl DmitSession {
                 }
             }
 
+            KeyInput::PageUp => self.prev_page(),
+            KeyInput::PageDown => self.next_page(),
+
             KeyInput::Enter => {
                 if self.preedit.is_empty() {
-                    self.last_kind = LastCommittedKind::None;
-                    self.context_tokens.clear();
+                    self.observe_idle_passthrough_nav(true);
                     KeyAction::PassThrough
                 } else {
                     // Enter ALWAYS commits exact verbatim ASCII (zero-friction escape hatch!)
@@ -282,12 +535,22 @@ impl DmitSession {
                 if self.preedit.is_empty() {
                     KeyAction::PassThrough
                 } else {
-                    // If the user is actively typing a multi-word CLI command or English phrase
-                    // like `git` -> Space -> `status`, check if keeping space inline makes sense?
-                    // Wait: on Space, commit the active candidate cleanly; if it's a CLI verb like `git`
-                    // and the user presses Space, committing `"git "` immediately gives them natural
-                    // real-time terminal feedback AND allows them to keep typing `status` right away!
                     self.commit_selected(true)
+                }
+            }
+
+            KeyInput::LiteralDigit(ch) => {
+                if self.preedit.is_empty() {
+                    self.last_kind = LastCommittedKind::Digit;
+                    KeyAction::PassThrough
+                } else if self.top_is_chinese() && !self.buffer_wants_inline_digits() {
+                    let out = self.commit_with_trailing_punct(ch, &ch.to_string());
+                    self.last_kind = LastCommittedKind::Digit;
+                    KeyAction::Commit(out)
+                } else {
+                    self.preedit.push(ch);
+                    self.refresh_candidates();
+                    KeyAction::UpdateUi
                 }
             }
 
@@ -295,100 +558,145 @@ impl DmitSession {
         }
     }
 
+    fn top_is_chinese(&self) -> bool {
+        self.candidates
+            .get(self.selected_idx)
+            .map(|c| !c.is_raw_ascii && c.primary_kind == SegKind::Chinese)
+            .unwrap_or(false)
+    }
+
     fn handle_char(&mut self, ch: char) -> KeyAction {
         // Case 1: Composition buffer is EMPTY
         if self.preedit.is_empty() {
-            // Pure lowercase a..=z enters zero-Shift unified composition!
             if ch.is_ascii_lowercase() {
                 self.preedit.push(ch);
                 self.refresh_candidates();
                 return KeyAction::UpdateUi;
             }
 
-            // Digits pass straight through and remember Digit context (so `3.14` never becomes `3。14`!)
             if ch.is_ascii_digit() {
                 self.last_kind = LastCommittedKind::Digit;
                 return KeyAction::PassThrough;
             }
 
-            // Uppercase A..=Z or leading code symbols (`:`, `/`, `-`, `_`, `~`, `@`, `#`) pass straight through!
+            // Context-smart punctuation when buffer is empty (check BEFORE generic code symbol passthrough
+            // so `\` -> `、` and `<`/`>` -> `《`/`》` work right after Chinese!)
+            if self.will_transform_idle_punct(ch) {
+                if let Some(smart) = self.smart_punctuation(ch) {
+                    self.last_kind = if smart.is_ascii() {
+                        LastCommittedKind::AsciiWord
+                    } else {
+                        LastCommittedKind::Chinese
+                    };
+                    if smart.len() == 1 && smart.starts_with(ch) {
+                        return KeyAction::PassThrough;
+                    }
+                    return KeyAction::Commit(smart);
+                }
+            }
+
             if ch.is_ascii_uppercase()
                 || matches!(
                     ch,
-                    '/' | '\\' | '-' | '_' | '~' | '@' | '#' | '$' | '`' | '<' | '>' | '|' | '=' | '+' | '*'
+                    '/' | '\\' | '-' | '_' | '~' | '@' | '#' | '$' | '`' | '<' | '>' | '|' | '=' | '+' | '*' | ':'
                 )
             {
                 self.last_kind = LastCommittedKind::AsciiWord;
                 return KeyAction::PassThrough;
             }
 
-            // Context-smart punctuation when buffer is empty
-            if let Some(smart) = self.smart_punctuation(ch) {
-                self.last_kind = if smart.is_ascii() {
-                    LastCommittedKind::AsciiWord
-                } else {
-                    LastCommittedKind::Chinese
-                };
-                if smart.len() == 1 && smart.starts_with(ch) {
-                    return KeyAction::PassThrough;
-                }
-                return KeyAction::Commit(smart);
-            }
-
             return KeyAction::PassThrough;
         }
 
         // Case 2: Composition buffer is NON-EMPTY
-        // Number keys 1..=5 select visible candidate directly - UNLESS buffer looks like a code/version
-        // identifier (e.g. `vec3`, `mat4`, `h2`, `u1`, `v0`, `utf8`, `192.168`) where digits belong inline!
+        // Number keys 1..=5 select from the CURRENT PAGE unless buffer looks like code/version (`vec3`, `python3`, `v0`)
         if ('1'..='5').contains(&ch) && !self.buffer_wants_inline_digits() {
-            let idx = (ch as u8 - b'1') as usize;
-            if idx < self.candidates.len().min(5) {
-                self.selected_idx = idx;
+            let offset = (ch as u8 - b'1') as usize;
+            let page_start = self.page_index() * PAGE_SIZE;
+            let abs_idx = page_start + offset;
+            if abs_idx < self.candidates.len() {
+                self.selected_idx = abs_idx;
                 return self.commit_selected(false);
+            } else if self.top_is_chinese() {
+                let out = self.commit_with_trailing_punct(ch, &ch.to_string());
+                self.last_kind = LastCommittedKind::Digit;
+                return KeyAction::Commit(out);
             }
         }
 
-        // Letters, apostrophe, and inline code characters stay in buffer when appropriate
-        if ch.is_ascii_alphabetic() || ch == '\'' {
+        // Number keys 6..=9, 0 while composing Chinese commit candidate + digit (`今天6`, `今天2026`)
+        // instead of corrupting Chinese into raw pinyin `jintian6`!
+        if ch.is_ascii_digit() && self.top_is_chinese() && !self.buffer_wants_inline_digits() {
+            let out = self.commit_with_trailing_punct(ch, &ch.to_string());
+            self.last_kind = LastCommittedKind::Digit;
+            return KeyAction::Commit(out);
+        }
+
+        // `-` and `=` paginate candidates when composing pure Chinese with > 1 page!
+        if matches!(ch, '-' | '=')
+            && self.top_is_chinese()
+            && !self.buffer_wants_inline_digits()
+            && self.page_count() > 1
+        {
+            return if ch == '-' {
+                self.prev_page()
+            } else {
+                self.next_page()
+            };
+        }
+
+        // Letters stay in composition buffer
+        if ch.is_ascii_alphabetic() {
             self.preedit.push(ch);
             self.refresh_candidates();
             return KeyAction::UpdateUi;
         }
 
-        if ch.is_ascii_digit() || matches!(ch, '_' | '-' | '/' | '@' | ':') {
+        // Apostrophe `'`: keep inline for pinyin separators (`xi'an`) and English contractions (`don't`);
+        // preserve closing `'` in code (`'hello'`) via decoder literal edge.
+        if ch == '\'' {
+            self.preedit.push('\'');
+            self.refresh_candidates();
+            return KeyAction::UpdateUi;
+        }
+
+        if ch.is_ascii_digit() || matches!(ch, '_' | '-' | '/' | '@') {
             self.preedit.push(ch);
             self.refresh_candidates();
             return KeyAction::UpdateUi;
         }
 
-        // Dot `.`: keep inline inside filenames/versions/identifiers (`foo.rs`, `v0.1`, `a.b`);
-        // otherwise if top candidate is Chinese prose, commit Chinese + `。` AND record full commit for Ctrl+;!
-        if ch == '.' {
+        // Dot `.` and Colon `:`: keep inline in filenames/URLs/versions/namespaces (`foo.rs`, `v0.1`, `http:`, `std::`),
+        // otherwise if top candidate is Chinese prose, commit Chinese + `。` / `：`!
+        if matches!(ch, '.' | ':') {
             let top_is_ascii = self
                 .candidates
                 .get(self.selected_idx)
-                .map(|c| c.is_raw_ascii || c.primary_kind == SegKind::Code || c.primary_kind == SegKind::English)
+                .map(|c| {
+                    c.is_raw_ascii
+                        || c.primary_kind == SegKind::Code
+                        || c.primary_kind == SegKind::English
+                })
                 .unwrap_or(true);
             if top_is_ascii || self.buffer_wants_inline_digits() {
-                self.preedit.push('.');
+                self.preedit.push(ch);
                 self.refresh_candidates();
                 return KeyAction::UpdateUi;
             }
-            let out = self.commit_with_trailing_punct('.', "。");
-            self.last_kind = LastCommittedKind::Chinese;
+            let cn_p = if ch == '.' { "。" } else { "：" };
+            let out = self.commit_with_trailing_punct(ch, cn_p);
             return KeyAction::Commit(out);
         }
 
         // Other punctuation while composing: commit active candidate + context-matched punctuation
-        // while preserving full trailing punctuation inside `last_commit` so `Ctrl + ;` flips cleanly!
-        if matches!(ch, ',' | ';' | '?' | '!' | '(' | ')' | '"' | '[' | ']') {
-            let top_is_cn = self
-                .candidates
-                .get(self.selected_idx)
-                .map(|c| !c.is_raw_ascii && c.primary_kind == SegKind::Chinese)
-                .unwrap_or(false);
-            let punct = if top_is_cn {
+        if matches!(
+            ch,
+            ',' | ';' | '?' | '!' | '(' | ')' | '"' | '[' | ']' | '\\' | '<' | '>' | '^'
+        ) {
+            let top_is_cn = self.top_is_chinese();
+            let force_cn_close =
+                (ch == '"' && self.quote_open) || (ch == ')' && self.cn_paren_depth > 0);
+            let punct = if top_is_cn || force_cn_close {
                 self.map_cn_punct(ch)
             } else {
                 ch.to_string()
@@ -397,9 +705,9 @@ impl DmitSession {
             return KeyAction::Commit(out);
         }
 
-        // Anything else: commit active candidate and append char
-        let committed = self.commit_text_only(false);
-        KeyAction::Commit(format!("{committed}{ch}"))
+        // Anything else (`+`, `=`, `*`, etc.): commit active candidate + literal char and record full commit
+        let out = self.commit_with_trailing_punct(ch, &ch.to_string());
+        KeyAction::Commit(out)
     }
 
     fn buffer_wants_inline_digits(&self) -> bool {
@@ -412,14 +720,19 @@ impl DmitSession {
             || self.preedit.contains('-')
             || self.preedit.contains('/')
             || self.preedit.contains('@')
-            || b.iter().any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+            || self.preedit.contains(':')
+            || b.iter().any(|c| c.is_ascii_digit())
         {
             return true;
         }
-        // Common short code/shader/version prefixes preceding digits:
-        // `v0`, `i5`, `u1`, `h2`, `vec3`, `mat4`, `arg1`, `utf8`, `int8`, `fp16`, `x64`
-        matches!(
-            self.preedit.as_str(),
+        // Only treat uppercase in preedit as inline-digit code when the top candidate is NOT mixed Chinese
+        // (so `dabaoWindowsanzhuangbao` and `wozaiyongGitHub` keep `1-5` selection working!).
+        if b.iter().any(|c| c.is_ascii_uppercase()) && !self.top_is_chinese() {
+            return true;
+        }
+        let lower = self.preedit.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
             "v" | "i"
                 | "x"
                 | "p"
@@ -427,6 +740,9 @@ impl DmitSession {
                 | "u"
                 | "s"
                 | "h"
+                | "o"
+                | "c"
+                | "k"
                 | "vec"
                 | "mat"
                 | "ivec"
@@ -438,58 +754,86 @@ impl DmitSession {
                 | "row"
                 | "utf"
                 | "int"
+                | "uint"
                 | "fp"
                 | "bf"
                 | "dx"
+                | "d3d"
                 | "sha"
+                | "md"
+                | "mp"
                 | "win"
                 | "py"
+                | "python"
                 | "rtx"
                 | "gpt"
-        )
+                | "qwen"
+                | "llama"
+                | "claude"
+                | "gemini"
+                | "http"
+                | "ipv"
+                | "tls"
+                | "cuda"
+                | "ps"
+                | "rc"
+                | "es"
+        ) {
+            return true;
+        }
+        // Mid-sentence tech stems before digits (`yongfp16`, `yongdx12`, `yongwin32`, `xievec3`)
+        for stem in [
+            "fp", "bf", "int", "uint", "utf", "dx", "d3d", "win", "vec", "mat", "http", "ipv",
+            "gpt", "rtx",
+        ] {
+            if lower.len() > stem.len() + 1 && lower.ends_with(stem) {
+                return true;
+            }
+        }
+        false
     }
 
     fn smart_punctuation(&mut self, ch: char) -> Option<String> {
+        let is_cn = self.last_kind == LastCommittedKind::Chinese;
         match ch {
-            '.' => match self.last_kind {
-                LastCommittedKind::Chinese => Some("。".to_string()),
-                _ => Some(".".to_string()),
-            },
-            ',' => match self.last_kind {
-                LastCommittedKind::Chinese => Some("，".to_string()),
-                _ => Some(",".to_string()),
-            },
-            ';' => match self.last_kind {
-                LastCommittedKind::Chinese => Some("；".to_string()),
-                _ => Some(";".to_string()),
-            },
-            ':' => match self.last_kind {
-                LastCommittedKind::Chinese => Some("：".to_string()),
-                _ => Some(":".to_string()),
-            },
-            '?' => match self.last_kind {
-                LastCommittedKind::Chinese => Some("？".to_string()),
-                _ => Some("?".to_string()),
-            },
-            '!' => match self.last_kind {
-                LastCommittedKind::Chinese => Some("！".to_string()),
-                _ => Some("!".to_string()),
-            },
-            '"' => match self.last_kind {
-                LastCommittedKind::Chinese => {
+            '.' => Some(if is_cn { "。" } else { "." }.to_string()),
+            ',' => Some(if is_cn { "，" } else { "," }.to_string()),
+            ';' => Some(if is_cn { "；" } else { ";" }.to_string()),
+            ':' => Some(if is_cn { "：" } else { ":" }.to_string()),
+            '?' => Some(if is_cn { "？" } else { "?" }.to_string()),
+            '!' => Some(if is_cn { "！" } else { "!" }.to_string()),
+            '\\' => Some(if is_cn { "、" } else { "\\" }.to_string()),
+            '[' => Some(if is_cn { "【" } else { "[" }.to_string()),
+            ']' => Some(if is_cn { "】" } else { "]" }.to_string()),
+            '<' => Some(if is_cn { "《" } else { "<" }.to_string()),
+            '>' => Some(if is_cn { "》" } else { ">" }.to_string()),
+            '^' => Some(if is_cn { "……" } else { "^" }.to_string()),
+            '"' => {
+                if is_cn || self.quote_open {
                     self.quote_open = !self.quote_open;
                     Some(if self.quote_open { "“" } else { "”" }.to_string())
+                } else {
+                    Some("\"".to_string())
                 }
-                _ => Some("\"".to_string()),
-            },
-            '(' => match self.last_kind {
-                LastCommittedKind::Chinese => Some("（".to_string()),
-                _ => Some("(".to_string()),
-            },
-            ')' => match self.last_kind {
-                LastCommittedKind::Chinese => Some("）".to_string()),
-                _ => Some(")".to_string()),
-            },
+            }
+            '(' => {
+                if is_cn {
+                    self.cn_paren_depth = self.cn_paren_depth.saturating_add(1);
+                    Some("（".to_string())
+                } else {
+                    Some("(".to_string())
+                }
+            }
+            ')' => {
+                if self.cn_paren_depth > 0 {
+                    self.cn_paren_depth -= 1;
+                    Some("）".to_string())
+                } else if is_cn {
+                    Some("）".to_string())
+                } else {
+                    Some(")".to_string())
+                }
+            }
             _ => None,
         }
     }
@@ -502,8 +846,20 @@ impl DmitSession {
             ':' => "：".into(),
             '?' => "？".into(),
             '!' => "！".into(),
-            '(' => "（".into(),
-            ')' => "）".into(),
+            '\\' => "、".into(),
+            '[' => "【".into(),
+            ']' => "】".into(),
+            '<' => "《".into(),
+            '>' => "》".into(),
+            '^' => "……".into(),
+            '(' => {
+                self.cn_paren_depth = self.cn_paren_depth.saturating_add(1);
+                "（".into()
+            }
+            ')' => {
+                self.cn_paren_depth = self.cn_paren_depth.saturating_sub(1);
+                "）".into()
+            }
             '"' => {
                 self.quote_open = !self.quote_open;
                 if self.quote_open { "“" } else { "”" }.into()
@@ -528,7 +884,32 @@ impl DmitSession {
                 rec.alt_decoded = format!("{}{}", rec.alt_decoded, emitted_punct);
             }
         }
+        // Keep `last_kind` aligned with the emitted trailing punctuation (fixes `我是UI，` losing Chinese context!)
+        if let Some(p_ch) = emitted_punct.chars().last() {
+            self.last_kind = if p_ch.is_ascii_digit() {
+                LastCommittedKind::Digit
+            } else if p_ch.is_ascii() {
+                LastCommittedKind::AsciiWord
+            } else {
+                LastCommittedKind::Chinese
+            };
+        }
         full_out
+    }
+
+    fn boost_user_choice(&mut self, raw_key: &str, text: &str, delta: f32) {
+        if raw_key.is_empty() || text.is_empty() {
+            return;
+        }
+        let lower_raw = raw_key.to_ascii_lowercase();
+        let full_k = format!("{lower_raw}\t{text}");
+        let entry = self.user_boosts.entry(full_k).or_insert(0.0);
+        *entry = (*entry + delta).clamp(-4.0, 12.0);
+        if !text.is_ascii() {
+            let word_entry = self.user_boosts.entry(text.to_string()).or_insert(0.0);
+            *word_entry = (*word_entry + delta * 0.5).clamp(-3.0, 6.0);
+        }
+        self.persist_user_history();
     }
 
     fn commit_text_only(&mut self, append_space_if_ascii: bool) -> String {
@@ -555,10 +936,9 @@ impl DmitSession {
             .map(|c| c.text.clone())
             .unwrap_or_else(|| chosen.text.clone());
 
-        // When Space commits a pure English/CLI token (like `git` -> Space -> `status`),
-        // append the space seamlessly so typing `git status` takes zero extra spacebars!
         let mut out_text = chosen.text.clone();
-        let pure_ascii_commit = chosen.is_raw_ascii
+        let pure_ascii_commit = self.config.append_space_after_ascii_commit
+            && chosen.is_raw_ascii
             && !out_text.is_empty()
             && out_text.is_ascii()
             && append_space_if_ascii;
@@ -566,10 +946,9 @@ impl DmitSession {
             out_text.push(' ');
         }
 
-        // Personal frequency adaptation: gently boost user-selected candidates
-        if self.selected_idx > 0 && !chosen.is_raw_ascii {
-            let entry = self.user_boosts.entry(chosen.text.clone()).or_insert(0.0);
-            *entry = (*entry + 1.2).min(4.8);
+        // Personal frequency adaptation: learn from non-default picks (both Chinese & English!)
+        if self.selected_idx > 0 {
+            self.boost_user_choice(&raw, &chosen.text, 2.2);
         }
 
         self.record_commit(&raw, &out_text, chosen.is_raw_ascii, &alt_cn, &chosen.tokens);
@@ -598,12 +977,42 @@ impl DmitSession {
             LastCommittedKind::None
         };
 
-        for &t in tokens {
-            if t != TOK_BOS {
-                if self.context_tokens.len() >= 12 {
-                    self.context_tokens.pop_front();
+        if let Some(&last_w) = tokens.last() {
+            if last_w != TOK_BOS {
+                self.last_word_tok = last_w;
+            }
+        }
+
+        if let Some(lm) = &self.engine.microlm {
+            if lm.is_char_hybrid() {
+                let mut enc = Vec::new();
+                lm.encode_mixed_text(committed, &mut enc);
+                for t in enc {
+                    if t != TOK_BOS {
+                        if self.context_tokens.len() >= 16 {
+                            self.context_tokens.pop_front();
+                        }
+                        self.context_tokens.push_back(t);
+                    }
                 }
-                self.context_tokens.push_back(t);
+            } else {
+                for &t in tokens {
+                    if t != TOK_BOS {
+                        if self.context_tokens.len() >= 12 {
+                            self.context_tokens.pop_front();
+                        }
+                        self.context_tokens.push_back(t);
+                    }
+                }
+            }
+        } else {
+            for &t in tokens {
+                if t != TOK_BOS {
+                    if self.context_tokens.len() >= 12 {
+                        self.context_tokens.pop_front();
+                    }
+                    self.context_tokens.push_back(t);
+                }
             }
         }
 
@@ -613,17 +1022,44 @@ impl DmitSession {
             was_raw_ascii,
             alt_decoded: alt_cn.to_string(),
         });
+        self.prev_commit_before_flip = None;
+    }
+
+    /// Roll back the `last_commit` state update if the host rejected `EditOp::ReplaceLast`.
+    pub fn revert_last_flip(&mut self) {
+        if let Some((old_rec, old_kind)) = self.prev_commit_before_flip.take() {
+            self.last_commit = old_rec;
+            self.last_kind = old_kind;
+        }
     }
 
     fn handle_flip_last_commit(&mut self) -> KeyAction {
-        // If currently composing, flip immediately between top Chinese candidate and raw ASCII!
+        // If currently composing, flip immediately between top Chinese candidate and verbatim raw ASCII!
         if !self.preedit.is_empty() {
             if let Some(raw_idx) = self.candidates.iter().position(|c| c.is_raw_ascii) {
                 if self.selected_idx == raw_idx {
-                    self.selected_idx = 0;
+                    if let Some(cn_idx) = self.candidates.iter().position(|c| !c.is_raw_ascii) {
+                        self.selected_idx = cn_idx;
+                        return KeyAction::UpdateUi;
+                    }
                 } else {
                     self.selected_idx = raw_idx;
+                    return KeyAction::UpdateUi;
                 }
+            } else {
+                // Synthesize verbatim raw ASCII candidate so `Ctrl+;` always works mid-composition!
+                let raw = self.preedit.clone();
+                self.candidates.push(Candidate {
+                    text: raw.clone(),
+                    score: -50.0,
+                    is_raw_ascii: true,
+                    had_rollover: false,
+                    tokens: Vec::new(),
+                    consumed_bytes: raw.len(),
+                    primary_kind: SegKind::English,
+                    preedit_segmented: raw,
+                });
+                self.selected_idx = self.candidates.len() - 1;
                 return KeyAction::UpdateUi;
             }
             return KeyAction::PassThrough;
@@ -634,7 +1070,6 @@ impl DmitSession {
         };
 
         let replacement = if prev.was_raw_ascii {
-            // Flip raw ASCII -> top Chinese decode!
             if prev.alt_decoded != prev.raw_keys && !prev.alt_decoded.is_empty() {
                 prev.alt_decoded.clone()
             } else {
@@ -646,7 +1081,6 @@ impl DmitSession {
                     .unwrap_or_else(|| prev.raw_keys.clone())
             }
         } else {
-            // Flip decoded Chinese -> exact raw ASCII!
             prev.raw_keys.clone()
         };
 
@@ -656,6 +1090,11 @@ impl DmitSession {
 
         let delete_utf16_len = prev.committed.encode_utf16().count();
         let expected_prev = prev.committed.clone();
+
+        self.prev_commit_before_flip = Some((self.last_commit.clone(), self.last_kind));
+
+        // Learn from user's explicit undo-flip correction!
+        self.boost_user_choice(&prev.raw_keys, &replacement, 2.5);
 
         self.last_commit = Some(LastCommitRecord {
             raw_keys: prev.raw_keys,

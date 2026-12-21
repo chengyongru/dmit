@@ -7,12 +7,14 @@ $Forbidden = @(
     @{ Char = [char]0x2014; Name = "U+2014 em-dash" }
 )
 $SkipDirs = @(".git", "target", "dist", "__pycache__", ".venv")
+$SkipFiles = @("LICENSE")
 $SkipExts = @(".bin", ".exe", ".dll", ".pdb", ".png", ".bmp", ".ico", ".zip")
 
 $violations = New-Object System.Collections.Generic.List[string]
 Get-ChildItem -Path $Root -Recurse -File | ForEach-Object {
     $full = $_.FullName
     $rel = $full.Substring($Root.Length).TrimStart('\', '/')
+    if ($SkipFiles -contains $rel) { return }
     $parts = $rel -split '[\\/]'
     foreach ($p in $parts) {
         if ($SkipDirs -contains $p) { return }

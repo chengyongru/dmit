@@ -1,14 +1,35 @@
-//! Pure-Rust INT8 Self-Normalized GRU Micro-LM (`DMITMLM1`).
-//! Zero external runtime DLLs; runtime-dispatched AVX2+FMA SIMD kernel on x86_64
-//! with portable scalar fallback.
-//! Because the output head is trained with Self-Normalized Cross-Entropy (|log Z| ~ 0),
-//! scoring any candidate token costs a single 192-element INT8 dot product (< 0.1 us).
+//! Pure-Rust INT8 Self-Normalized GRU Micro-LM (`DMITMLM1` legacy word-level &
+//! `DMITMLM2` 0%-UNK CJK-char + English-word hybrid multi-layer GRU).
+//! Zero external runtime DLLs; runtime-dispatched 4-row unrolled AVX2+FMA SIMD kernel on x86_64
+//! with portable scalar fallback and Prefix-Trie batch rescoring.
 
-use bytemuck::cast_slice;
+use crate::lexicon::{TOK_BOS, TOK_NUM, TOK_UNK_CN, TOK_UNK_EN};
+use bytemuck::{cast_slice, Pod, Zeroable};
 use std::borrow::Cow;
 
 const MAX_DIM: usize = 256;
+const MAX_LAYERS: usize = 2;
+const CJK_BASE: u32 = 0x4E00;
+const CJK_END: u32 = 0x9FFF;
+const CJK_SPAN: usize = (CJK_END - CJK_BASE + 1) as usize;
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct CharMapRaw {
+    cp: u32,
+    tok_id: u16,
+    _pad: u16,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct EnMapRaw {
+    key_off: u32,
+    key_len: u16,
+    tok_id: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct QMatRef {
     rows: usize,
     cols: usize,
@@ -17,20 +38,37 @@ struct QMatRef {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct GruLayerWeights {
+    w_ih: QMatRef,
+    b_ih_off: usize,
+    w_hh: QMatRef,
+    b_hh_off: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct GruState {
-    pub h: [f32; MAX_DIM],
+    pub h: [[f32; MAX_DIM]; MAX_LAYERS],
     pub dim: usize,
+    pub num_layers: usize,
 }
 
 pub struct MicroLm {
     backing: Cow<'static, [u8]>,
+    version: u32,
     vocab_size: usize,
     dim: usize,
+    num_layers: usize,
+    // V2 char+en vocabulary lookup tables
+    char_map_off: usize,
+    num_char_map: usize,
+    cjk_lut: Vec<u16>,
+    en_map_off: usize,
+    num_en_map: usize,
+    en_keys_off: usize,
+    en_keys_len: usize,
+    // Quantized network weights
     emb: QMatRef,
-    gru_w_ih: QMatRef,
-    gru_b_ih_off: usize,
-    gru_w_hh: QMatRef,
-    gru_b_hh_off: usize,
+    layers: Vec<GruLayerWeights>,
     out_w: QMatRef,
     out_b_off: usize,
     bos_state: GruState,
@@ -42,12 +80,51 @@ impl MicroLm {
         if bytes.len() < 32 {
             return Err("microlm file too short".into());
         }
-        if &bytes[0..8] != b"DMITMLM1" {
-            return Err("invalid microlm magic (expected DMITMLM1)".into());
+        let magic = &bytes[0..8];
+        if magic == b"DMITMLM2" {
+            Self::from_bytes_v2(bytes)
+        } else if magic == b"DMITMLM1" {
+            Self::from_bytes_v1(bytes)
+        } else {
+            Err("invalid microlm magic (expected DMITMLM1 or DMITMLM2)".into())
         }
+    }
+
+    fn take_qmat(
+        bytes: &[u8],
+        cursor: &mut usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<QMatRef, String> {
+        let scales_off = *cursor;
+        let scales_bytes = rows * 4;
+        let data_off = scales_off + scales_bytes;
+        let data_bytes = rows * cols;
+        *cursor = data_off + data_bytes;
+        if *cursor > bytes.len() {
+            return Err("truncated microlm quantized matrix".into());
+        }
+        Ok(QMatRef {
+            rows,
+            cols,
+            scales_off,
+            data_off,
+        })
+    }
+
+    fn take_f32_vec(bytes: &[u8], cursor: &mut usize, len: usize) -> Result<usize, String> {
+        let off = *cursor;
+        *cursor += len * 4;
+        if *cursor > bytes.len() {
+            return Err("truncated microlm bias vector".into());
+        }
+        Ok(off)
+    }
+
+    fn from_bytes_v1(bytes: Cow<'static, [u8]>) -> Result<Self, String> {
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         if version != 1 {
-            return Err(format!("unsupported microlm version {version}"));
+            return Err(format!("unsupported DMITMLM1 version {version}"));
         }
         let vocab_size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         let dim = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
@@ -56,39 +133,152 @@ impl MicroLm {
         }
 
         let mut cursor = 32usize;
-        let take_qmat = |cursor: &mut usize, rows: usize, cols: usize| -> Result<QMatRef, String> {
-            let scales_off = *cursor;
-            let scales_bytes = rows * 4;
-            let data_off = scales_off + scales_bytes;
-            let data_bytes = rows * cols;
-            *cursor = data_off + data_bytes;
-            if *cursor > bytes.len() {
-                return Err("truncated microlm quantized matrix".into());
-            }
-            Ok(QMatRef {
-                rows,
-                cols,
-                scales_off,
-                data_off,
-            })
-        };
-        let take_f32_vec = |cursor: &mut usize, len: usize| -> Result<usize, String> {
-            let off = *cursor;
-            *cursor += len * 4;
-            if *cursor > bytes.len() {
-                return Err("truncated microlm bias vector".into());
-            }
-            Ok(off)
+        let emb = Self::take_qmat(&bytes, &mut cursor, vocab_size, dim)?;
+        let gru_w_ih = Self::take_qmat(&bytes, &mut cursor, 3 * dim, dim)?;
+        let gru_b_ih_off = Self::take_f32_vec(&bytes, &mut cursor, 3 * dim)?;
+        let gru_w_hh = Self::take_qmat(&bytes, &mut cursor, 3 * dim, dim)?;
+        let gru_b_hh_off = Self::take_f32_vec(&bytes, &mut cursor, 3 * dim)?;
+        let out_w = Self::take_qmat(&bytes, &mut cursor, vocab_size, dim)?;
+        let out_b_off = Self::take_f32_vec(&bytes, &mut cursor, vocab_size)?;
+
+        let layer0 = GruLayerWeights {
+            w_ih: gru_w_ih,
+            b_ih_off: gru_b_ih_off,
+            w_hh: gru_w_hh,
+            b_hh_off: gru_b_hh_off,
         };
 
-        let emb = take_qmat(&mut cursor, vocab_size, dim)?;
-        let gru_w_ih = take_qmat(&mut cursor, 3 * dim, dim)?;
-        let gru_b_ih_off = take_f32_vec(&mut cursor, 3 * dim)?;
-        let gru_w_hh = take_qmat(&mut cursor, 3 * dim, dim)?;
-        let gru_b_hh_off = take_f32_vec(&mut cursor, 3 * dim)?;
-        let out_w = take_qmat(&mut cursor, vocab_size, dim)?;
-        let out_b_off = take_f32_vec(&mut cursor, vocab_size)?;
+        Self::finish_init(
+            bytes,
+            1,
+            vocab_size,
+            dim,
+            1,
+            0,
+            0,
+            Vec::new(),
+            0,
+            0,
+            0,
+            0,
+            emb,
+            vec![layer0],
+            out_w,
+            out_b_off,
+        )
+    }
 
+    fn from_bytes_v2(bytes: Cow<'static, [u8]>) -> Result<Self, String> {
+        if bytes.len() < 48 {
+            return Err("DMITMLM2 header too short".into());
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if version != 2 {
+            return Err(format!("unsupported DMITMLM2 version {version}"));
+        }
+        let vocab_size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let dim = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let num_layers = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+        let num_char_map = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+        let num_en_map = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+        let en_keys_len = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+
+        if vocab_size == 0 || dim == 0 || dim > MAX_DIM || num_layers == 0 || num_layers > MAX_LAYERS {
+            return Err(format!(
+                "invalid DMITMLM2 shape V={vocab_size} D={dim} L={num_layers}"
+            ));
+        }
+
+        let mut cursor = 48usize;
+        let char_map_off = cursor;
+        let char_map_bytes = num_char_map * std::mem::size_of::<CharMapRaw>();
+        cursor += char_map_bytes;
+        if cursor > bytes.len() {
+            return Err("truncated DMITMLM2 char_map".into());
+        }
+
+        let en_map_off = cursor;
+        let en_map_bytes = num_en_map * std::mem::size_of::<EnMapRaw>();
+        cursor += en_map_bytes;
+        if cursor > bytes.len() {
+            return Err("truncated DMITMLM2 en_map".into());
+        }
+
+        let en_keys_off = cursor;
+        let en_keys_padded = ((en_keys_len + 3) / 4) * 4;
+        cursor += en_keys_padded;
+        if cursor > bytes.len() {
+            return Err("truncated DMITMLM2 en_keys".into());
+        }
+
+        // Build O(1) direct LUT for U+4E00..=U+9FFF (only 42 KB)
+        let mut cjk_lut = vec![TOK_UNK_CN; CJK_SPAN];
+        {
+            let cmap: &[CharMapRaw] =
+                cast_slice(&bytes[char_map_off..char_map_off + char_map_bytes]);
+            for e in cmap {
+                if e.cp >= CJK_BASE && e.cp <= CJK_END {
+                    cjk_lut[(e.cp - CJK_BASE) as usize] = e.tok_id;
+                }
+            }
+        }
+
+        let emb = Self::take_qmat(&bytes, &mut cursor, vocab_size, dim)?;
+        let mut layers = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            let w_ih = Self::take_qmat(&bytes, &mut cursor, 3 * dim, dim)?;
+            let b_ih_off = Self::take_f32_vec(&bytes, &mut cursor, 3 * dim)?;
+            let w_hh = Self::take_qmat(&bytes, &mut cursor, 3 * dim, dim)?;
+            let b_hh_off = Self::take_f32_vec(&bytes, &mut cursor, 3 * dim)?;
+            layers.push(GruLayerWeights {
+                w_ih,
+                b_ih_off,
+                w_hh,
+                b_hh_off,
+            });
+        }
+        let out_w = Self::take_qmat(&bytes, &mut cursor, vocab_size, dim)?;
+        let out_b_off = Self::take_f32_vec(&bytes, &mut cursor, vocab_size)?;
+
+        Self::finish_init(
+            bytes,
+            2,
+            vocab_size,
+            dim,
+            num_layers,
+            char_map_off,
+            num_char_map,
+            cjk_lut,
+            en_map_off,
+            num_en_map,
+            en_keys_off,
+            en_keys_len,
+            emb,
+            layers,
+            out_w,
+            out_b_off,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_init(
+        bytes: Cow<'static, [u8]>,
+        version: u32,
+        vocab_size: usize,
+        dim: usize,
+        num_layers: usize,
+        char_map_off: usize,
+        num_char_map: usize,
+        cjk_lut: Vec<u16>,
+        en_map_off: usize,
+        num_en_map: usize,
+        en_keys_off: usize,
+        en_keys_len: usize,
+        emb: QMatRef,
+        layers: Vec<GruLayerWeights>,
+        out_w: QMatRef,
+        out_b_off: usize,
+    ) -> Result<Self, String> {
         #[cfg(target_arch = "x86_64")]
         let use_avx2 =
             std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
@@ -96,26 +286,32 @@ impl MicroLm {
         let use_avx2 = false;
 
         let zero_state = GruState {
-            h: [0.0f32; MAX_DIM],
+            h: [[0.0f32; MAX_DIM]; MAX_LAYERS],
             dim,
+            num_layers,
         };
 
         let mut lm = Self {
             backing: bytes,
+            version,
             vocab_size,
             dim,
+            num_layers,
+            char_map_off,
+            num_char_map,
+            cjk_lut,
+            en_map_off,
+            num_en_map,
+            en_keys_off,
+            en_keys_len,
             emb,
-            gru_w_ih,
-            gru_b_ih_off,
-            gru_w_hh,
-            gru_b_hh_off,
+            layers,
             out_w,
             out_b_off,
             bos_state: zero_state,
             use_avx2,
         };
-        // Precompute <BOS> (token 0) hidden state once at load time
-        lm.bos_state = lm.step(&zero_state, 0);
+        lm.bos_state = lm.step(&zero_state, TOK_BOS);
         Ok(lm)
     }
 
@@ -127,9 +323,102 @@ impl MicroLm {
         self.dim
     }
 
+    pub fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    #[inline]
+    pub fn is_char_hybrid(&self) -> bool {
+        self.version >= 2
+    }
+
     #[inline]
     pub fn initial_state(&self) -> GruState {
         self.bos_state
+    }
+
+    /// Encode a single Chinese character to its V2 token ID in O(1).
+    #[inline]
+    pub fn encode_char(&self, ch: char) -> u16 {
+        let cp = ch as u32;
+        if cp >= CJK_BASE && cp <= CJK_END && !self.cjk_lut.is_empty() {
+            return self.cjk_lut[(cp - CJK_BASE) as usize];
+        }
+        if self.num_char_map > 0 {
+            let cmap: &[CharMapRaw] = cast_slice(
+                &self.backing[self.char_map_off
+                    ..self.char_map_off + self.num_char_map * std::mem::size_of::<CharMapRaw>()],
+            );
+            if let Ok(idx) = cmap.binary_search_by_key(&cp, |e| e.cp) {
+                return cmap[idx].tok_id;
+            }
+        }
+        TOK_UNK_CN
+    }
+
+    /// Encode an English/ASCII word (case-insensitive) to its V2 token ID.
+    pub fn encode_en_word(&self, word: &str) -> u16 {
+        if word.is_empty() {
+            return TOK_UNK_EN;
+        }
+        if word.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return TOK_NUM;
+        }
+        if self.num_en_map == 0 {
+            return TOK_UNK_EN;
+        }
+        let mut lower_buf = [0u8; 32];
+        let lower: &[u8] = if word.len() <= lower_buf.len() {
+            for (i, &b) in word.as_bytes().iter().enumerate() {
+                lower_buf[i] = b.to_ascii_lowercase();
+            }
+            &lower_buf[..word.len()]
+        } else {
+            return TOK_UNK_EN;
+        };
+
+        let emap: &[EnMapRaw] = cast_slice(
+            &self.backing
+                [self.en_map_off..self.en_map_off + self.num_en_map * std::mem::size_of::<EnMapRaw>()],
+        );
+        let keys = &self.backing[self.en_keys_off..self.en_keys_off + self.en_keys_len];
+        let res = emap.binary_search_by(|e| {
+            let s = e.key_off as usize;
+            let end = (s + e.key_len as usize).min(keys.len());
+            keys[s..end].cmp(lower)
+        });
+        match res {
+            Ok(i) => emap[i].tok_id,
+            Err(_) => TOK_UNK_EN,
+        }
+    }
+
+    /// Encode arbitrary mixed Chinese+English text directly into V2 char+en token IDs.
+    pub fn encode_mixed_text(&self, text: &str, out: &mut Vec<u16>) {
+        out.clear();
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii() {
+                if b.is_ascii_alphanumeric() {
+                    let start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                        i += 1;
+                    }
+                    out.push(self.encode_en_word(&text[start..i]));
+                } else {
+                    i += 1;
+                }
+            } else if let Some(ch) = text[i..].chars().next() {
+                if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                    out.push(self.encode_char(ch));
+                }
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
     }
 
     #[inline]
@@ -144,13 +433,36 @@ impl MicroLm {
     }
 
     #[inline]
+    fn qmat_all_i8(&self, m: &QMatRef) -> &[i8] {
+        cast_slice(&self.backing[m.data_off..m.data_off + m.rows * m.cols])
+    }
+
+    #[inline]
     fn dot_qrow(&self, qrow: &[i8], scale: f32, x: &[f32]) -> f32 {
         #[cfg(target_arch = "x86_64")]
         if self.use_avx2 {
-            // SAFETY: `self.use_avx2` verified both AVX2 and FMA at runtime in `from_bytes`.
+            // SAFETY: `self.use_avx2` verified both AVX2 and FMA at runtime in `finish_init`.
             return unsafe { dot_qrow_avx2(qrow, scale, x) };
         }
         dot_qrow_scalar(qrow, scale, x)
+    }
+
+    #[inline]
+    fn matvec_q_bias(&self, m: &QMatRef, bias: &[f32], x: &[f32], out: &mut [f32]) {
+        let scales = self.f32_slice(m.scales_off, m.rows);
+        let qdata = self.qmat_all_i8(m);
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx2 && (m.cols % 16 == 0) && (m.rows % 4 == 0) {
+            // SAFETY: `self.use_avx2` verified AVX2+FMA; dimensions checked above.
+            unsafe {
+                matvec_q_bias_avx2_4row(qdata, scales, bias, x, m.rows, m.cols, out);
+            }
+            return;
+        }
+        for row in 0..m.rows {
+            let r_off = row * m.cols;
+            out[row] = dot_qrow_scalar(&qdata[r_off..r_off + m.cols], scales[row], x) + bias[row];
+        }
     }
 
     /// Score `ln P(target_token | state)` in O(D) via Self-Normalized output row.
@@ -160,11 +472,12 @@ impl MicroLm {
         let qrow = self.qmat_row_i8(&self.out_w, tid);
         let scale = self.f32_slice(self.out_w.scales_off, self.out_w.rows)[tid];
         let bias = self.f32_slice(self.out_b_off, self.vocab_size)[tid];
-        (self.dot_qrow(qrow, scale, &state.h[..self.dim]) + bias).clamp(-18.0, 2.0)
+        let top_h = &state.h[self.num_layers - 1][..self.dim];
+        (self.dot_qrow(qrow, scale, top_h) + bias).clamp(-18.0, 2.0)
     }
 
-    /// Advance the 1-layer PyTorch-compatible GRU by one token (`[r, z, n]` gate order)
-    /// using sequential row streaming and zero heap allocations.
+    /// Advance the 1- or 2-layer PyTorch-compatible GRU by one token (`[r, z, n]` gate order)
+    /// using 4-row unrolled AVX2 matvec and zero heap allocations.
     pub fn step(&self, prev: &GruState, token_id: u16) -> GruState {
         let d = self.dim;
         let d3 = 3 * d;
@@ -177,34 +490,40 @@ impl MicroLm {
         for i in 0..d {
             x[i] = (emb_q[i] as f32) * emb_s;
         }
-        let x_slice = &x[..d];
-        let h_prev = &prev.h[..d];
 
-        let b_ih = self.f32_slice(self.gru_b_ih_off, d3);
-        let s_ih = self.f32_slice(self.gru_w_ih.scales_off, d3);
+        let mut next_state = GruState {
+            h: [[0.0f32; MAX_DIM]; MAX_LAYERS],
+            dim: d,
+            num_layers: self.num_layers,
+        };
+
         let mut ih = [0.0f32; MAX_DIM * 3];
-        for row in 0..d3 {
-            ih[row] = self.dot_qrow(self.qmat_row_i8(&self.gru_w_ih, row), s_ih[row], x_slice)
-                + b_ih[row];
-        }
-
-        let b_hh = self.f32_slice(self.gru_b_hh_off, d3);
-        let s_hh = self.f32_slice(self.gru_w_hh.scales_off, d3);
         let mut hh = [0.0f32; MAX_DIM * 3];
-        for row in 0..d3 {
-            hh[row] = self.dot_qrow(self.qmat_row_i8(&self.gru_w_hh, row), s_hh[row], h_prev)
-                + b_hh[row];
+
+        for l in 0..self.num_layers {
+            let lw = &self.layers[l];
+            let inp = if l == 0 {
+                &x[..d]
+            } else {
+                &next_state.h[l - 1][..d]
+            };
+            let h_prev = &prev.h[l][..d];
+            let b_ih = self.f32_slice(lw.b_ih_off, d3);
+            let b_hh = self.f32_slice(lw.b_hh_off, d3);
+
+            self.matvec_q_bias(&lw.w_ih, b_ih, inp, &mut ih[..d3]);
+            self.matvec_q_bias(&lw.w_hh, b_hh, h_prev, &mut hh[..d3]);
+
+            let h_out = &mut next_state.h[l];
+            for i in 0..d {
+                let r = sigmoid(ih[i] + hh[i]);
+                let z = sigmoid(ih[d + i] + hh[d + i]);
+                let n = (ih[2 * d + i] + r * hh[2 * d + i]).tanh();
+                h_out[i] = (1.0 - z) * n + z * h_prev[i];
+            }
         }
 
-        let mut h_new = [0.0f32; MAX_DIM];
-        for i in 0..d {
-            let r = sigmoid(ih[i] + hh[i]);
-            let z = sigmoid(ih[d + i] + hh[d + i]);
-            let n = (ih[2 * d + i] + r * hh[2 * d + i]).tanh();
-            h_new[i] = (1.0 - z) * n + z * h_prev[i];
-        }
-
-        GruState { h: h_new, dim: d }
+        next_state
     }
 
     /// Score a token sequence starting from `base_state`, skipping the trailing unused GRU step.
@@ -221,46 +540,109 @@ impl MicroLm {
         total
     }
 
-    /// Score a small batch of candidate sequences while reusing GRU hidden states across shared prefixes.
+    /// Score a batch of candidate sequences using an exact Prefix Trie so every shared prefix
+    /// is stepped at most once and leaf tokens never invoke `step`.
     pub fn score_sequences_batch(
         &self,
         base_state: &GruState,
         seqs: &[Vec<u16>],
         out_scores: &mut Vec<f32>,
     ) {
-        out_scores.clear();
-        out_scores.reserve(seqs.len());
-        let mut memo: Vec<(&[u16], GruState, f32)> = Vec::with_capacity(24);
+        self.score_sequences_trie(base_state, seqs, out_scores);
+    }
+}
 
-        for seq in seqs {
+// Helper for Prefix-Trie scoring that safely handles one sequence being a strict prefix of another:
+impl MicroLm {
+    /// Exact Prefix-Trie batch scorer that cleanly handles arbitrary prefix overlap including
+    /// when a shorter candidate is a strict prefix of a longer candidate.
+    pub fn score_sequences_trie(
+        &self,
+        base_state: &GruState,
+        seqs: &[Vec<u16>],
+        out_scores: &mut Vec<f32>,
+    ) {
+        out_scores.clear();
+        out_scores.resize(seqs.len(), 0.0);
+        if seqs.is_empty() {
+            return;
+        }
+
+        struct TrieNode {
+            parent: u32,
+            tok: u16,
+            state: Option<GruState>,
+            cum_score: f32,
+            first_child: u32,
+            next_sibling: u32,
+        }
+
+        const NONE: u32 = u32::MAX;
+        let mut nodes: Vec<TrieNode> = Vec::with_capacity(seqs.len() * 5 + 8);
+        nodes.push(TrieNode {
+            parent: 0,
+            tok: TOK_BOS,
+            state: Some(*base_state),
+            cum_score: 0.0,
+            first_child: NONE,
+            next_sibling: NONE,
+        });
+
+        for (seq_idx, seq) in seqs.iter().enumerate() {
             if seq.is_empty() {
-                out_scores.push(0.0);
                 continue;
             }
-            let mut start_idx = 0usize;
-            let mut state = *base_state;
-            let mut total = 0.0f32;
-
-            for &(pref, st, cum) in &memo {
-                if pref.len() <= seq.len() && pref.len() > start_idx && seq.starts_with(pref) {
-                    start_idx = pref.len();
-                    state = st;
-                    total = cum;
-                }
-            }
-
+            let mut cur = 0usize;
             let last = seq.len() - 1;
-            for idx in start_idx..seq.len() {
-                let tok = seq[idx];
-                total += self.score_token(&state, tok);
-                if idx < last {
-                    state = self.step(&state, tok);
-                    if memo.len() < 32 {
-                        memo.push((&seq[..=idx], state, total));
+            for (pos, &tok) in seq.iter().enumerate() {
+                let mut existing = None;
+                let mut ch = nodes[cur].first_child;
+                while ch != NONE {
+                    let ch_u = ch as usize;
+                    if nodes[ch_u].tok == tok {
+                        existing = Some(ch_u);
+                        break;
                     }
+                    ch = nodes[ch_u].next_sibling;
+                }
+
+                if let Some(child_id) = existing {
+                    if pos < last && nodes[child_id].state.is_none() {
+                        let p_st = nodes[cur].state.expect("parent state present");
+                        let stepped = self.step(&p_st, tok);
+                        nodes[child_id].state = Some(stepped);
+                    }
+                    cur = child_id;
+                } else {
+                    if nodes[cur].state.is_none() {
+                        let gp = nodes[cur].parent as usize;
+                        let c_tok = nodes[cur].tok;
+                        let gp_st = nodes[gp].state.expect("grandparent state present");
+                        nodes[cur].state = Some(self.step(&gp_st, c_tok));
+                    }
+                    let parent_state = nodes[cur].state.expect("parent state present");
+                    let tok_score = self.score_token(&parent_state, tok);
+                    let cum = nodes[cur].cum_score + tok_score;
+                    let child_state = if pos < last {
+                        Some(self.step(&parent_state, tok))
+                    } else {
+                        None
+                    };
+                    let new_id = nodes.len() as u32;
+                    let prev_first = nodes[cur].first_child;
+                    nodes.push(TrieNode {
+                        parent: cur as u32,
+                        tok,
+                        state: child_state,
+                        cum_score: cum,
+                        first_child: NONE,
+                        next_sibling: prev_first,
+                    });
+                    nodes[cur].first_child = new_id;
+                    cur = new_id as usize;
                 }
             }
-            out_scores.push(total);
+            out_scores[seq_idx] = nodes[cur].cum_score;
         }
     }
 }
@@ -289,6 +671,20 @@ fn dot_qrow_scalar(qrow: &[i8], scale: f32, x: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum256_ps(acc: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi128 = _mm256_extractf128_ps::<1>(acc);
+    let lo128 = _mm256_castps256_ps128(acc);
+    let sum128 = _mm_add_ps(lo128, hi128);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(sums, sums);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn dot_qrow_avx2(qrow: &[i8], scale: f32, x: &[f32]) -> f32 {
     use std::arch::x86_64::*;
 
@@ -302,34 +698,89 @@ unsafe fn dot_qrow_avx2(qrow: &[i8], scale: f32, x: &[f32]) -> f32 {
 
     while i + 16 <= n {
         let q8_0 = _mm_loadl_epi64(q_ptr.add(i) as *const __m128i);
-        let q32_0 = _mm256_cvtepi8_epi32(q8_0);
-        let qf_0 = _mm256_cvtepi32_ps(q32_0);
+        let qf_0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8_0));
         let xf_0 = _mm256_loadu_ps(x_ptr.add(i));
         acc0 = _mm256_fmadd_ps(qf_0, xf_0, acc0);
 
         let q8_1 = _mm_loadl_epi64(q_ptr.add(i + 8) as *const __m128i);
-        let q32_1 = _mm256_cvtepi8_epi32(q8_1);
-        let qf_1 = _mm256_cvtepi32_ps(q32_1);
+        let qf_1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8_1));
         let xf_1 = _mm256_loadu_ps(x_ptr.add(i + 8));
         acc1 = _mm256_fmadd_ps(qf_1, xf_1, acc1);
 
         i += 16;
     }
 
-    let acc = _mm256_add_ps(acc0, acc1);
-    let hi128 = _mm256_extractf128_ps::<1>(acc);
-    let lo128 = _mm256_castps256_ps128(acc);
-    let sum128 = _mm_add_ps(lo128, hi128);
-    let shuf = _mm_movehdup_ps(sum128);
-    let sums = _mm_add_ps(sum128, shuf);
-    let shuf2 = _mm_movehl_ps(sums, sums);
-    let mut sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
-
+    let mut sum = hsum256_ps(_mm256_add_ps(acc0, acc1));
     while i < n {
         sum += (*q_ptr.add(i) as f32) * (*x_ptr.add(i));
         i += 1;
     }
     sum * scale
+}
+
+/// 4-row unrolled AVX2+FMA INT8 matvec + bias: loads `x` once per 16 elements across 4 output rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matvec_q_bias_avx2_4row(
+    qdata: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let q_base = qdata.as_ptr();
+    let x_ptr = x.as_ptr();
+
+    let mut r = 0usize;
+    while r + 4 <= rows {
+        let r0 = q_base.add(r * cols);
+        let r1 = q_base.add((r + 1) * cols);
+        let r2 = q_base.add((r + 2) * cols);
+        let r3 = q_base.add((r + 3) * cols);
+
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+
+        let mut i = 0usize;
+        while i + 16 <= cols {
+            let xf0 = _mm256_loadu_ps(x_ptr.add(i));
+            let xf1 = _mm256_loadu_ps(x_ptr.add(i + 8));
+
+            let q00 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r0.add(i) as *const __m128i)));
+            let q01 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r0.add(i + 8) as *const __m128i)));
+            a0 = _mm256_fmadd_ps(q00, xf0, a0);
+            a0 = _mm256_fmadd_ps(q01, xf1, a0);
+
+            let q10 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r1.add(i) as *const __m128i)));
+            let q11 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r1.add(i + 8) as *const __m128i)));
+            a1 = _mm256_fmadd_ps(q10, xf0, a1);
+            a1 = _mm256_fmadd_ps(q11, xf1, a1);
+
+            let q20 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r2.add(i) as *const __m128i)));
+            let q21 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r2.add(i + 8) as *const __m128i)));
+            a2 = _mm256_fmadd_ps(q20, xf0, a2);
+            a2 = _mm256_fmadd_ps(q21, xf1, a2);
+
+            let q30 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r3.add(i) as *const __m128i)));
+            let q31 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r3.add(i + 8) as *const __m128i)));
+            a3 = _mm256_fmadd_ps(q30, xf0, a3);
+            a3 = _mm256_fmadd_ps(q31, xf1, a3);
+
+            i += 16;
+        }
+
+        out[r] = hsum256_ps(a0) * scales[r] + bias[r];
+        out[r + 1] = hsum256_ps(a1) * scales[r + 1] + bias[r + 1];
+        out[r + 2] = hsum256_ps(a2) * scales[r + 2] + bias[r + 2];
+        out[r + 3] = hsum256_ps(a3) * scales[r + 3] + bias[r + 3];
+        r += 4;
+    }
 }
 
 #[inline]
@@ -358,6 +809,41 @@ mod tests {
                 assert!(
                     (simd - scalar).abs() < 1e-4,
                     "len={len}: simd={simd} vs scalar={scalar}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_4row_matvec_matches_scalar_reference() {
+        let rows = 12usize;
+        let cols = 192usize;
+        let mut qdata = vec![0i8; rows * cols];
+        let mut scales = vec![0.0f32; rows];
+        let mut bias = vec![0.0f32; rows];
+        let mut x = vec![0.0f32; cols];
+        for r in 0..rows {
+            scales[r] = 0.01 * (r as f32 + 1.0);
+            bias[r] = -0.3 + 0.07 * (r as f32);
+            for c in 0..cols {
+                qdata[r * cols + c] = (((r * 31 + c * 17) as i32 % 251) - 125) as i8;
+            }
+        }
+        for c in 0..cols {
+            x[c] = ((c as f32) * 0.11).cos() * 1.3;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            let mut out = vec![0.0f32; rows];
+            unsafe {
+                matvec_q_bias_avx2_4row(&qdata, &scales, &bias, &x, rows, cols, &mut out);
+            }
+            for r in 0..rows {
+                let ref_v = dot_qrow_scalar(&qdata[r * cols..(r + 1) * cols], scales[r], &x) + bias[r];
+                assert!(
+                    (out[r] - ref_v).abs() < 1e-3,
+                    "row={r}: avx2={} vs scalar={ref_v}",
+                    out[r]
                 );
             }
         }

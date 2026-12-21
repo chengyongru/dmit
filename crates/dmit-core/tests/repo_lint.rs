@@ -9,6 +9,9 @@ const FORBIDDEN_CHARS: &[(char, &str)] = &[
     ('\u{2014}', "U+2014 em-dash"),
 ];
 
+// Keep upstream verbatim license text exempt from typography lint.
+const SKIP_REL_PATHS: &[&str] = &["LICENSE"];
+
 fn find_forbidden_in_text(text: &str) -> Vec<(usize, usize, &'static str)> {
     let mut hits = Vec::new();
     for (line_idx, line) in text.lines().enumerate() {
@@ -74,11 +77,14 @@ fn repo_forbids_middle_dot_and_emdash_everywhere() {
 
     let mut violations = Vec::new();
     for path in files {
+        let rel = path.strip_prefix(repo_root).unwrap_or(&path);
+        if SKIP_REL_PATHS.iter().any(|p| rel == Path::new(p)) {
+            continue;
+        }
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
         for (line, col, desc) in find_forbidden_in_text(&content) {
-            let rel = path.strip_prefix(repo_root).unwrap_or(&path);
             violations.push(format!("{}:{}:{}: forbidden {}", rel.display(), line, col, desc));
         }
     }

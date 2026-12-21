@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Forge DMIT production binary lexicon (data/dmit_lexicon.bin) and train
-INT8 Self-Normalized GRU Micro-LM (data/dmit_microlm_int8.bin) on NVIDIA RTX 5090.
+Forge DMIT V2 production binary lexicon (`DMITLEX2`: full-vocab CSR Kneser-Ney Bigram LM +
+dedicated English prefix index) and train V2 0%-UNK CJK-char + English-word hybrid
+2-layer INT8 Self-Normalized GRU Micro-LM (`DMITMLM2`) on CUDA GPU.
 
 Binary formats:
-  1. DMITLEX1 (dmit_lexicon.bin)
-  2. DMITMLM1 (dmit_microlm_int8.bin)
+  1. DMITLEX2 (data/dmit_lexicon.bin)
+  2. DMITMLM2 (data/dmit_microlm_int8.bin)
 """
 
 import collections
@@ -14,26 +15,26 @@ import os
 import random
 import re
 import struct
-import subprocess
 import time
 from pathlib import Path
 
 import jieba
 import numpy as np
+import requests
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-WORK_DIR = Path(os.environ.get("DMIT_FORGE_DIR", "/home/hr/dmit_forge"))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WORK_DIR = Path(os.environ.get("DMIT_FORGE_DIR", str(REPO_ROOT / "target" / "dmit_forge")))
 RAW_DIR = WORK_DIR / "raw"
 OUT_DIR = WORK_DIR / "out"
 RAW_DIR.mkdir(parents=True, exist_ok=True)
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 RIME_MIRRORS = [
+    "https://raw.githubusercontent.com/iDvel/rime-ice/main",
     "https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main",
     "https://fastly.jsdelivr.net/gh/iDvel/rime-ice@main",
-    "https://raw.githubusercontent.com/iDvel/rime-ice/main",
 ]
 RIME_FILES = [
     ("8105.dict.yaml", "cn_dicts/8105.dict.yaml"),
@@ -46,8 +47,14 @@ FLAG_ENGLISH = 1 << 1
 FLAG_TECH_CLI = 1 << 2
 FLAG_MULTI_CHAR = 1 << 3
 
-VOCAB_SIZE = 16384
-MODEL_DIM = 192
+# V2 Decoupled Token Spaces:
+#   - Lexicon Word-LM token IDs: up to 65,535 words (all 8105 chars + ~54k Chinese words + ~3.5k English words)
+#   - Micro-LM Char+EN Hybrid token IDs: 12,288 (0% UNK on all 8105 standard Simplified Chinese chars + ~4,179 EN words!)
+LEX_WORD_VOCAB = 65535
+MLM_VOCAB_SIZE = 12288
+MLM_DIM = 192
+MLM_LAYERS = 2
+
 TOK_BOS = 0
 TOK_UNK_CN = 1
 TOK_UNK_EN = 2
@@ -65,35 +72,22 @@ def download_file(name: str, rel_path: str) -> Path:
         url = f"{base}/{rel_path}"
         print(f"[fetch] trying {url} ...")
         try:
-            res = subprocess.run(
-                [
-                    "curl",
-                    "-fsSL",
-                    "--connect-timeout",
-                    "8",
-                    "--max-time",
-                    "45",
-                    "--speed-limit",
-                    "8192",
-                    "--speed-time",
-                    "10",
-                    "-o",
-                    str(tmp),
-                    url,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=55,
-            )
-            if res.returncode == 0 and tmp.exists() and tmp.stat().st_size > 1024:
+            with requests.get(url, stream=True, timeout=60, headers={"User-Agent": "dmit-forge/2.0"}) as r:
+                if r.status_code != 200:
+                    last_err = f"HTTP {r.status_code}"
+                    continue
+                with tmp.open("wb") as f:
+                    for chunk in r.iter_content(chunk_size=1 << 18):
+                        if chunk:
+                            f.write(chunk)
+            if tmp.exists() and tmp.stat().st_size > 1024:
                 tmp.replace(dest)
                 print(f"[fetch] saved {name} ({dest.stat().st_size:,} bytes)")
                 return dest
-            last_err = res.stderr.strip() or f"exit {res.returncode}"
         except Exception as e:
             last_err = str(e)
-        if tmp.exists():
-            tmp.unlink()
+            if tmp.exists():
+                tmp.unlink()
     raise RuntimeError(f"Failed to download {name} from all mirrors: {last_err}")
 
 
@@ -120,7 +114,6 @@ def parse_rime_dict(path: Path, max_len: int = 6):
             word = parts[0].strip()
             if not word or len(word) > max_len:
                 continue
-            # Keep clean CJK characters only
             if not all("\u4e00" <= ch <= "\u9fff" for ch in word):
                 continue
             syls = [normalize_syllable(x) for x in parts[1].strip().split()]
@@ -137,7 +130,7 @@ def parse_rime_dict(path: Path, max_len: int = 6):
     return entries
 
 
-# High-signal English + Developer + CLI vocabulary
+# Curated English + Developer + Bilingual Tech/CLI vocabulary
 # Tuple: (lowercase_key, surface_display, relative_weight, is_tech_cli)
 TECH_AND_CLI_WORDS = [
     # Core CLI & shell commands
@@ -166,13 +159,16 @@ TECH_AND_CLI_WORDS = [
     ("origin", "origin", 45000, True),
     ("main", "main", 75000, True),
     ("master", "master", 45000, True),
-    ("head", "HEAD", 40000, True),
+    ("head", "head", 40000, True),
     ("cargo", "cargo", 85000, True),
     ("rustc", "rustc", 55000, True),
     ("rustup", "rustup", 45000, True),
     ("clippy", "clippy", 45000, True),
     ("rust", "Rust", 85000, True),
-    ("python", "Python", 80000, True),
+    ("python", "Python", 85000, True),
+    ("java", "Java", 85000, True),
+    ("swift", "Swift", 70000, True),
+    ("kotlin", "Kotlin", 65000, True),
     ("pytest", "pytest", 55000, True),
     ("pip", "pip", 55000, True),
     ("uv", "uv", 50000, True),
@@ -244,15 +240,14 @@ TECH_AND_CLI_WORDS = [
     ("pr", "PR", 85000, True),
     ("mr", "MR", 45000, True),
     ("ci", "CI", 70000, True),
-    ("cd", "cd", 70000, True),
-    # Programming / systems / AI concepts
+    # Programming / systems / AI / daily tech concepts
     ("bug", "bug", 95000, True),
     ("fix", "fix", 75000, True),
     ("feat", "feat", 60000, True),
     ("refactor", "refactor", 55000, True),
     ("docs", "docs", 55000, True),
     ("chore", "chore", 45000, True),
-    ("ai", "AI", 90000, True),
+    ("ai", "AI", 85000, True),
     ("id", "ID", 80000, True),
     ("os", "OS", 75000, True),
     ("ip", "IP", 75000, True),
@@ -266,14 +261,18 @@ TECH_AND_CLI_WORDS = [
     ("ux", "UX", 60000, True),
     ("dom", "DOM", 60000, True),
     ("css", "CSS", 70000, True),
-    ("html", "HTML", 70000, True),
+    ("html", "HTML", 75000, True),
     ("json", "JSON", 85000, True),
     ("yaml", "YAML", 70000, True),
     ("toml", "TOML", 65000, True),
-    ("xml", "XML", 55000, True),
-    ("sql", "SQL", 70000, True),
+    ("xml", "XML", 60000, True),
+    ("sql", "SQL", 75000, True),
+    ("mysql", "MySQL", 70000, True),
     ("sqlite", "SQLite", 65000, True),
-    ("redis", "Redis", 60000, True),
+    ("redis", "Redis", 65000, True),
+    ("nginx", "Nginx", 65000, True),
+    ("kafka", "Kafka", 60000, True),
+    ("spark", "Spark", 60000, True),
     ("http", "HTTP", 75000, True),
     ("https", "HTTPS", 65000, True),
     ("grpc", "gRPC", 55000, True),
@@ -282,8 +281,8 @@ TECH_AND_CLI_WORDS = [
     ("quic", "QUIC", 55000, True),
     ("dns", "DNS", 60000, True),
     ("tls", "TLS", 55000, True),
-    ("ssl", "SSL", 55000, True),
-    ("url", "URL", 70000, True),
+    ("ssl", "SSL", 60000, True),
+    ("url", "URL", 75000, True),
     ("uri", "URI", 45000, True),
     ("jwt", "JWT", 55000, True),
     ("oauth", "OAuth", 60000, True),
@@ -297,7 +296,7 @@ TECH_AND_CLI_WORDS = [
     ("gpu", "GPU", 85000, True),
     ("cpu", "CPU", 85000, True),
     ("npu", "NPU", 60000, True),
-    ("ram", "RAM", 65000, True),
+    ("ram", "RAM", 68000, True),
     ("vram", "VRAM", 60000, True),
     ("ssd", "SSD", 55000, True),
     ("cuda", "CUDA", 75000, True),
@@ -308,7 +307,7 @@ TECH_AND_CLI_WORDS = [
     ("token", "token", 85000, True),
     ("tokens", "tokens", 65000, True),
     ("prompt", "prompt", 80000, True),
-    ("agent", "Agent", 85000, True),
+    ("agent", "Agent", 80000, True),
     ("agents", "agents", 60000, True),
     ("model", "model", 75000, True),
     ("weight", "weight", 55000, True),
@@ -347,7 +346,7 @@ TECH_AND_CLI_WORDS = [
     ("tailscale", "Tailscale", 75000, True),
     ("obsidian", "Obsidian", 60000, True),
     ("discord", "Discord", 65000, True),
-    ("steam", "Steam", 65000, True),
+    ("steam", "Steam", 70000, True),
     ("lol", "LOL", 75000, True),
     ("shader", "shader", 80000, True),
     ("buffer", "buffer", 80000, True),
@@ -364,7 +363,7 @@ TECH_AND_CLI_WORDS = [
     ("react", "React", 75000, True),
     ("vite", "Vite", 65000, True),
     ("typescript", "TypeScript", 75000, True),
-    ("javascript", "JavaScript", 70000, True),
+    ("javascript", "JavaScript", 75000, True),
     ("golang", "Golang", 60000, True),
     ("zig", "Zig", 60000, True),
     ("struct", "struct", 70000, True),
@@ -392,7 +391,7 @@ TECH_AND_CLI_WORDS = [
     ("error", "error", 75000, True),
     ("panic", "panic", 65000, True),
     ("null", "null", 65000, True),
-    ("none", "None", 60000, True),
+    ("none", "none", 60000, True),
     ("true", "true", 65000, True),
     ("false", "false", 65000, True),
     ("config", "config", 75000, True),
@@ -423,16 +422,16 @@ TECH_AND_CLI_WORDS = [
     ("dpi", "DPI", 65000, True),
     ("utf", "UTF", 60000, True),
     ("ascii", "ASCII", 65000, True),
-    ("shift", "Shift", 85000, True),
+    ("shift", "Shift", 80000, True),
     ("ctrl", "Ctrl", 75000, True),
     ("alt", "Alt", 70000, True),
-    ("tab", "Tab", 70000, True),
+    ("tab", "Tab", 65000, True),
     ("esc", "Esc", 65000, True),
-    ("enter", "Enter", 70000, True),
-    ("space", "Space", 70000, True),
+    ("enter", "Enter", 65000, True),
+    ("space", "space", 65000, True),
     ("backspace", "Backspace", 65000, True),
     ("readme", "README", 70000, True),
-    ("license", "LICENSE", 55000, True),
+    ("license", "license", 55000, True),
     ("demo", "demo", 75000, True),
     ("mvp", "MVP", 65000, True),
     ("todo", "TODO", 65000, True),
@@ -482,7 +481,6 @@ TECH_AND_CLI_WORDS = [
     ("query", "query", 65000, True),
     ("index", "index", 65000, True),
     ("search", "search", 70000, True),
-    ("match", "match", 65000, True),
     ("filter", "filter", 65000, True),
     ("parse", "parse", 65000, True),
     ("format", "format", 65000, True),
@@ -512,7 +510,7 @@ TECH_AND_CLI_WORDS = [
     ("deploy", "deploy", 65000, True),
     ("setup", "setup", 70000, True),
     ("script", "script", 65000, True),
-    ("shell", "shell", 70000, True),
+    ("shell", "shell", 65000, True),
     ("pwsh", "pwsh", 60000, True),
     ("bash", "bash", 65000, True),
     ("zsh", "zsh", 60000, True),
@@ -524,20 +522,20 @@ TECH_AND_CLI_WORDS = [
     ("deepseek", "DeepSeek", 75000, True),
     ("qwen", "Qwen", 75000, True),
     ("chatgpt", "ChatGPT", 75000, True),
-    ("web", "Web", 65000, True),
+    ("web", "web", 70000, True),
     ("webui", "WebUI", 70000, True),
-    ("app", "App", 82000, True),
-    ("ios", "iOS", 72000, True),
-    ("android", "Android", 70000, True),
-    ("iphone", "iPhone", 70000, False),
-    ("ipad", "iPad", 65000, False),
+    ("app", "app", 85000, True),
+    ("ios", "iOS", 75000, True),
+    ("android", "Android", 75000, True),
+    ("iphone", "iPhone", 70000, True),
+    ("ipad", "iPad", 65000, True),
     ("mac", "Mac", 72000, True),
-    ("macbook", "MacBook", 65000, False),
-    ("wifi", "WiFi", 65000, False),
-    ("pdf", "PDF", 80000, True),
-    ("ppt", "PPT", 70000, True),
-    ("excel", "Excel", 65000, False),
-    ("word", "Word", 65000, False),
+    ("macbook", "MacBook", 65000, True),
+    ("wifi", "WiFi", 75000, True),
+    ("pdf", "PDF", 82000, True),
+    ("ppt", "PPT", 72000, True),
+    ("excel", "Excel", 72000, True),
+    ("word", "Word", 70000, True),
     ("markdown", "Markdown", 70000, True),
     ("cool", "cool", 70000, False),
     ("nice", "nice", 65000, False),
@@ -547,10 +545,8 @@ TECH_AND_CLI_WORDS = [
     ("no", "no", 50000, False),
     ("try", "try", 70000, False),
     ("use", "use", 65000, False),
-    ("make", "make", 65000, False),
     ("take", "take", 55000, False),
     ("text", "text", 70000, True),
-    ("word", "word", 65000, False),
     ("work", "work", 65000, False),
     ("time", "time", 65000, False),
     ("type", "type", 70000, True),
@@ -596,14 +592,11 @@ TECH_AND_CLI_WORDS = [
     ("before", "before", 55000, False),
     ("always", "always", 55000, False),
     ("never", "never", 60000, False),
-    ("dont", "don't", 50000, False),
     ("twice", "twice", 65000, False),
     ("once", "once", 65000, False),
     ("zero", "zero", 65000, False),
-    ("one", "one", 60000, False),
-    ("two", "two", 60000, False),
-    ("true", "true", 65000, True),
-    ("false", "false", 65000, True),
+    ("one", "one", 65000, False),
+    ("two", "two", 65000, False),
     ("alpha", "alpha", 60000, True),
     ("beta", "beta", 60000, True),
     ("nightly", "nightly", 55000, True),
@@ -613,13 +606,11 @@ TECH_AND_CLI_WORDS = [
     ("target", "target", 65000, True),
     ("system", "system", 65000, True),
     ("native", "native", 65000, True),
-    ("local", "local", 65000, True),
     ("global", "global", 60000, True),
     ("default", "default", 65000, True),
     ("custom", "custom", 60000, True),
     ("feature", "feature", 65000, True),
     ("features", "features", 60000, True),
-    ("option", "option", 60000, True),
     ("flag", "flag", 60000, True),
     ("flags", "flags", 55000, True),
     ("args", "args", 60000, True),
@@ -642,7 +633,6 @@ TECH_AND_CLI_WORDS = [
     ("gateway", "gateway", 65000, True),
     ("session", "session", 65000, True),
     ("context", "context", 70000, True),
-    ("window", "window", 70000, True),
     ("screen", "screen", 65000, True),
     ("mouse", "mouse", 60000, False),
     ("keyboard", "keyboard", 65000, True),
@@ -656,19 +646,18 @@ TECH_AND_CLI_WORDS = [
     ("video", "video", 65000, False),
     ("audio", "audio", 65000, False),
     ("image", "image", 65000, True),
-    ("model", "model", 75000, True),
     ("dataset", "dataset", 65000, True),
     ("corpus", "corpus", 60000, True),
     ("vocab", "vocab", 60000, True),
     ("vector", "vector", 65000, True),
     ("matrix", "matrix", 65000, True),
-    ("layer", "layer", 65000, True),
     ("gradient", "gradient", 60000, True),
     ("loss", "loss", 65000, True),
     ("epoch", "epoch", 60000, True),
     ("checkpoint", "checkpoint", 60000, True),
     ("inference", "inference", 65000, True),
     ("quantize", "quantize", 55000, True),
+    ("quantization", "quantization", 65000, True),
     ("compile", "compile", 65000, True),
     ("linker", "linker", 55000, True),
     ("binary", "binary", 65000, True),
@@ -682,10 +671,8 @@ TECH_AND_CLI_WORDS = [
     ("surface", "surface", 60000, True),
     ("texture", "texture", 60000, True),
     ("pixel", "pixel", 65000, True),
-    ("vector", "vector", 65000, True),
 ]
 
-# Also ensure critical Chinese technical terms exist with solid weights
 TECH_CN_BOOST = [
     ("幂等", ["mi", "deng"], 35000),
     ("幂等的", ["mi", "deng", "de"], 25000),
@@ -813,14 +800,35 @@ TECH_CN_BOOST = [
 ]
 
 
+def load_google_20k_ranks():
+    """Fetch real-world Google Trillion-Word English frequency ranks (first20hours/google-10000-english, MIT)."""
+    dest = RAW_DIR / "google_20k.txt"
+    if not dest.exists() or dest.stat().st_size < 1024:
+        url = "https://raw.githubusercontent.com/first20hours/google-10000-english/master/20k.txt"
+        try:
+            r = requests.get(url, timeout=30, headers={"User-Agent": "dmit-forge/2.0"})
+            if r.status_code == 200 and len(r.content) > 10000:
+                dest.write_bytes(r.content)
+                print(f"[fetch] saved google_20k.txt ({len(r.content):,} bytes)")
+        except Exception as e:
+            print(f"[fetch] WARN: google_20k.txt skipped ({e})")
+    ranks = {}
+    if dest.exists():
+        for idx, line in enumerate(dest.read_text(encoding="utf-8", errors="ignore").splitlines()):
+            w = line.strip().lower()
+            if w and w.isalpha() and w not in ranks:
+                ranks[w] = idx
+        print(f"[lexicon] loaded {len(ranks):,} Google English frequency ranks")
+    return ranks
+
+
 def load_english_base():
-    """Load ~10k common English words from rime-ice en_dicts if available, plus curated tech terms."""
+    """Load FULL A-Z English vocabulary from rime-ice en.dict.yaml + Google 20k Zipf ranks + curated tech."""
     en_entries = {}
-    # Optional download of rime-ice en.dict.yaml for broad real English coverage
+    g20k = load_google_20k_ranks()
     try:
         en_path = download_file("en.dict.yaml", "en_dicts/en.dict.yaml")
         in_body = False
-        count = 0
         with en_path.open("r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 s = line.strip()
@@ -837,35 +845,39 @@ def load_english_base():
                 if not re.fullmatch(r"[A-Za-z]{2,18}", word):
                     continue
                 key = word.lower()
-                # Filter out short 2-3 letter ambiguous English words that collide violently with top Mandarin syllables
-                # unless explicitly curated in TECH_AND_CLI_WORDS
                 if len(key) <= 3:
                     continue
-                w = 800
+                if key in g20k:
+                    w = int(45000.0 / (1.0 + g20k[key] / 350.0))
+                else:
+                    w = 250
                 if len(parts) >= 3:
                     try:
-                        w = max(50, int(float(parts[2].strip())))
+                        w = max(w, min(25000, int(float(parts[2].strip()))))
                     except ValueError:
-                        w = 800
+                        pass
+                surf = word.lower() if not word.isupper() else word
                 if key not in en_entries or w > en_entries[key][1]:
-                    en_entries[key] = (word, min(w, 25000), False)
-                count += 1
-                if count >= 22000:
-                    break
-        print(f"[lexicon] loaded {len(en_entries):,} base English words from rime-ice en.dict.yaml")
+                    en_entries[key] = (surf, w, False)
+        print(f"[lexicon] loaded FULL A-Z {len(en_entries):,} base English words from en.dict.yaml")
     except Exception as e:
-        print(f"[lexicon] optional en.dict.yaml skipped ({e}), using curated vocabulary")
+        print(f"[lexicon] WARN: en.dict.yaml skipped ({e})")
+
+    # Also ensure every 4+ letter word in google_20k is present even if missing from en.dict.yaml
+    for key, rank in g20k.items():
+        if len(key) >= 4 and key not in en_entries:
+            w = int(45000.0 / (1.0 + rank / 350.0))
+            en_entries[key] = (key, w, False)
 
     for key, surface, weight, is_cli in TECH_AND_CLI_WORDS:
         prev = en_entries.get(key)
-        if prev is None or weight >= prev[1]:
-            en_entries[key] = (surface, weight, is_cli)
+        if prev is None or weight >= prev[1] or is_cli:
+            en_entries[key] = (surface, max(weight, prev[1] if prev else 0), is_cli)
 
     return en_entries
 
 
 def load_clean_public_corpus(path: Path):
-    """Load strictly leak-free cleaned public multi-domain clauses."""
     if not path.exists():
         return []
     lines = []
@@ -878,10 +890,12 @@ def load_clean_public_corpus(path: Path):
     return lines
 
 
+CLAUSE_PART_RE = re.compile(r"[\u4e00-\u9fff]+|[A-Za-z][A-Za-z0-9]{1,15}")
+
+
 def segment_clause_to_words(clause: str, valid_cn_words: set, en_lower_to_surf: dict):
-    """Segment a mixed CN+EN clause into lexicon-aligned word tokens using jieba + English regex."""
     tokens = []
-    for part in re.findall(r"[\u4e00-\u9fff]+|[A-Za-z][A-Za-z0-9.+-]{1,15}", clause):
+    for part in CLAUSE_PART_RE.findall(clause):
         if "\u4e00" <= part[0] <= "\u9fff":
             for w in jieba.cut(part, cut_all=False):
                 if w in valid_cn_words:
@@ -895,229 +909,32 @@ def segment_clause_to_words(clause: str, valid_cn_words: set, en_lower_to_surf: 
     return tokens
 
 
-def build_training_sentences(cn_words, en_entries, word_to_tok, public_tokenized=None):
-    """Build real multi-domain public training sequences + curated bilingual/CLI disambiguation probes."""
-    rng = random.Random(20261221)
-    sentences = []
-
-    if public_tokenized:
-        for toks in public_tokenized:
-            ids = [word_to_tok.get(w, TOK_UNK_EN if w.isascii() else TOK_UNK_CN) for w in toks]
-            if len(ids) >= 2:
-                sentences.append(ids)
-        print(f"[corpus] added {len(sentences):,} real cleaned public multi-domain training sequences")
-
-    # Group Chinese words by frequency rank for natural collocation sampling
-    cn_ranked = [w for w, _ in sorted(cn_words.items(), key=lambda kv: -kv[1]) if w in word_to_tok]
-    top_cn = cn_ranked[:3500]
-    mid_cn = cn_ranked[3500:] if len(cn_ranked) > 3500 else top_cn
-    tech_en = [surf for k, (surf, wt, is_cli) in en_entries.items() if is_cli and surf in word_to_tok]
-    common_en = [surf for k, (surf, wt, is_cli) in en_entries.items() if not is_cli and surf in word_to_tok]
-    if not common_en:
-        common_en = tech_en
-
-    # 1. Explicit high-signal bilingual, homophone-disambiguation, and CLI templates (heavily reinforced)
-    gold_patterns = [
-        # Homophone disambiguation in tech vs daily contexts
-        ["这个", "函数", "是", "幂等", "的"],
-        ["保证", "接口", "是", "幂等", "的"],
-        ["接口", "需要", "支持", "幂等"],
-        ["这个", "API", "是", "幂等", "的"],
-        ["检查", "内存泄漏", "和", "死锁"],
-        ["定位", "内存泄漏", "问题"],
-        ["避免", "多线程", "死锁"],
-        ["这个", "线程", "安全", "吗"],
-        ["使用", "协程", "降低", "延迟"],
-        ["修复", "空指针", "异常"],
-        ["指针", "异常"],
-        ["捕获", "指针", "异常"],
-        ["一场", "大雨"],
-        ["下班", "回家"],
-        ["打磨", "一下", "UI"],
-        ["还是要", "打磨", "一下", "UI"],
-        ["可能", "都不是", "很重要"],
-        ["单词", "自动补全"],
-        ["没有", "补全", "单词", "的", "功能"],
-        ["释放", "文件", "句柄"],
-        ["这个", "句柄", "没有", "关闭"],
-        ["编译", "通过", "了"],
-        ["编译", "着色器", "失败"],
-        ["修改", "shader", "的", "buffer", "对齐"],
-        ["这个", "shader", "的", "buffer", "不对齐"],
-        ["我在", "写", "Rust", "和", "shader"],
-        ["我在写", "Rust", "代码"],
-        ["我在看", "wgpu", "的", "shader"],
-        ["我在用", "WezTerm", "和", "komorebi"],
-        ["帮我", "加一个", "komorebi", "白名单"],
-        ["这个", "PR", "有个", "bug"],
-        ["提交", "一个", "PR"],
-        ["提交", "一个", "commit"],
-        ["修复", "这个", "bug"],
-        ["拉取", "最新", "分支"],
-        ["合并", "到", "main", "分支"],
-        ["回滚", "刚才", "的", "提交"],
-        ["打包", "Windows", "安装包"],
-        ["上传", "release", "安装包"],
-        ["配置", "JSON", "文件"],
-        ["解析", "YAML", "配置"],
-        ["测试", "输入法", "体验"],
-        ["中英混输", "非常", "流畅"],
-        ["不需要", "手动切换", "中英文"],
-        ["解决", "粘连问题"],
-        ["我们", "试试看", "这个", "输入法"],
-        ["今天下午", "看看", "代码"],
-        ["良好的", "输入体验"],
-        ["良好", "的", "习惯"],
-        ["两个人", "的", "想法"],
-        ["双屏", "显示", "效果", "很好"],
-        ["这台", "电脑", "程序", "跑得", "很快"],
-        ["另外", "一个", "东西"],
-        ["这是", "什么", "问题"],
-        ["我现在", "打开", "终端"],
-        ["查看", "候选框", "延迟"],
-        ["不要", "让我", "按", "Shift"],
-        ["不要", "再", "按", "Backspace"],
-        ["开启", "热重载", "功能"],
-        ["加载", "INT8", "量化", "权重"],
-        ["训练", "小模型", "推理", "很快"],
-        ["用", "RTX", "显卡", "训练", "模型"],
-        ["普通", "核显", "也能", "流畅", "运行"],
-        ["验证", "日常", "和", "极端场景"],
-        ["达到", "生产级别", "质量"],
-        ["创建", "GitHub", "仓库", "保存", "代码", "和", "权重"],
-        ["运行", "benchmark", "测试", "latency"],
-        ["优化", "memory", "和", "cache"],
-        # Pure CLI & English collocations
-        ["git", "status"],
-        ["git", "diff"],
-        ["git", "commit"],
-        ["git", "push", "origin", "main"],
-        ["git", "pull", "origin", "main"],
-        ["git", "checkout", "main"],
-        ["git", "branch"],
-        ["git", "log"],
-        ["git", "stash"],
-        ["git", "clone"],
-        ["cargo", "test", "release"],
-        ["cargo", "run", "release"],
-        ["cargo", "build", "release"],
-        ["cargo", "check"],
-        ["cargo", "clippy"],
-        ["docker", "compose", "up"],
-        ["docker", "compose", "down"],
-        ["docker", "build"],
-        ["docker", "ps"],
-        ["npm", "run", "build"],
-        ["npm", "run", "dev"],
-        ["npm", "install"],
-        ["pnpm", "install"],
-        ["python", "test"],
-        ["pytest", "test"],
-        ["clang", "build"],
-        ["clang", "compiler"],
-        ["text", "align"],
-        ["main", "branch"],
-        ["try", "again"],
-        ["hello", "world"],
-        ["open", "source"],
-        ["local", "model"],
-        ["memory", "align"],
-        ["string", "format"],
-        ["system", "design"],
-        ["domain", "name"],
-        ["train", "model"],
-        ["launch", "app"],
-        ["plain", "text"],
-        ["read", "write"],
-        ["input", "output"],
-        ["debug", "mode"],
-        ["release", "build"],
-    ]
-
-    # Repeat gold patterns cleanly so key technical/bilingual/CLI collocations stay crisp
-    gold_reps = 220 if public_tokenized else 400
-    for _ in range(gold_reps):
-        for pat in gold_patterns:
-            toks = [word_to_tok.get(w, TOK_UNK_EN if w.isascii() else TOK_UNK_CN) for w in pat]
-            if len(toks) >= 2:
-                sentences.append(toks)
-
-    # 2. Compositional Chinese + Mixed Tech sentence templates (small supplement when real public corpus is present)
-    subjects = ["我", "我们", "你", "他", "系统", "程序", "引擎", "模型", "输入法", "终端", "代码", "服务", "客户端", "浏览器"]
-    verbs_cn = ["写", "看", "用", "修", "改", "测", "跑", "查", "加", "删", "加载", "编译", "提交", "合并", "回滚", "配置", "调试", "部署", "优化", "验证", "支持", "解决", "保存", "上传", "打开", "关闭", "切换"]
-    objs_cn = ["代码", "问题", "配置", "文件", "接口", "分支", "仓库", "内存", "线程", "协程", "指针", "句柄", "延迟", "权重", "模型", "词库", "候选框", "白名单", "安装包", "程序", "电脑", "想法", "东西", "功能", "架构", "逻辑", "数据", "缓存", "体验", "状态", "网络", "日志"]
-    adjs_cn = ["很好的", "良好的", "极快的", "稳定的", "干净的", "简单的", "复杂的", "正常的", "最新的", "本地的", "原生的", "轻量的", "流畅的", "正确的", "准确的"]
-    adverbs = ["现在", "今天", "刚才", "直接", "自动", "完全", "可以", "需要", "已经", "正在", "马上", "先", "再", "不要", "应该", "确实"]
-    connectors = ["和", "或者", "但是", "所以", "然后", "而且", "因为", "如果"]
-
-    def tok(w):
-        if w in word_to_tok:
-            return word_to_tok[w]
-        return TOK_UNK_EN if w.isascii() else TOK_UNK_CN
-
-    synth_count = 35000 if public_tokenized else 120000
-    for _ in range(synth_count):
-        mode = rng.random()
-        if mode < 0.42:
-            # Natural Chinese sentence
-            s = [rng.choice(subjects)]
-            if rng.random() < 0.65:
-                s.append(rng.choice(adverbs))
-            s.append(rng.choice(verbs_cn))
-            if rng.random() < 0.45:
-                s.append(rng.choice(["这个", "一个", "那个", "新的", "所有"]))
-            if rng.random() < 0.35:
-                s.append(rng.choice(adjs_cn))
-            s.append(rng.choice(objs_cn))
-            if rng.random() < 0.35:
-                s.append(rng.choice(connectors))
-                s.append(rng.choice(verbs_cn))
-                s.append(rng.choice(objs_cn))
-            if rng.random() < 0.4:
-                s.append(rng.choice(["了", "吗", "吧", "的"]))
-        elif mode < 0.78:
-            # Mixed Chinese + Tech English sentence (core DMIT use-case!)
-            en1 = rng.choice(tech_en)
-            s = [rng.choice(subjects)]
-            if rng.random() < 0.6:
-                s.append(rng.choice(adverbs))
-            s.append(rng.choice(verbs_cn))
-            if rng.random() < 0.5:
-                s.append(rng.choice(["这个", "一个", "本地"]))
-            s.append(en1)
-            if rng.random() < 0.55:
-                s.append("的")
-                s.append(rng.choice(objs_cn + tech_en))
-            if rng.random() < 0.35:
-                s.append("和")
-                s.append(rng.choice(tech_en))
-        elif mode < 0.90:
-            # Multi-word English / CLI phrases
-            if rng.random() < 0.5:
-                head = rng.choice(["git", "cargo", "docker", "npm", "pnpm", "python", "ssh", "curl", "clang"])
-                args = rng.sample(tech_en, k=rng.randint(1, 3))
-                s = [head] + args
-            else:
-                pool = tech_en + common_en
-                s = [rng.choice(pool) for _ in range(rng.randint(2, 5))]
+def encode_clause_char_hybrid(clause: str, char_to_tok: dict, en_lower_to_tok: dict):
+    """Encode a mixed CN+EN clause into V2 0%-UNK char+en hybrid token IDs."""
+    ids = []
+    for part in CLAUSE_PART_RE.findall(clause):
+        if "\u4e00" <= part[0] <= "\u9fff":
+            for ch in part:
+                ids.append(char_to_tok.get(ch, TOK_UNK_CN))
         else:
-            # Broad rime-ice phrase vocabulary sampling so all 16k tokens get rich embeddings
-            k_len = rng.randint(3, 6)
-            s = [rng.choice(top_cn if rng.random() < 0.7 else mid_cn) for _ in range(k_len)]
-
-        sentences.append([tok(w) for w in s])
-
-    rng.shuffle(sentences)
-    return sentences
+            ids.append(en_lower_to_tok.get(part.lower(), TOK_UNK_EN))
+    return ids
 
 
 class SelfNormalizedGRU(nn.Module):
-    def __init__(self, vocab_size: int, dim: int):
+    def __init__(self, vocab_size: int, dim: int, num_layers: int = 2, dropout: float = 0.1):
         super().__init__()
         self.vocab_size = vocab_size
         self.dim = dim
+        self.num_layers = num_layers
         self.emb = nn.Embedding(vocab_size, dim)
-        self.gru = nn.GRU(dim, dim, num_layers=1, batch_first=True)
+        self.gru = nn.GRU(
+            dim,
+            dim,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=dropout if num_layers > 1 else 0.0,
+        )
         self.out = nn.Linear(dim, vocab_size)
         nn.init.normal_(self.emb.weight, std=0.05)
         nn.init.normal_(self.out.weight, std=0.05)
@@ -1126,8 +943,7 @@ class SelfNormalizedGRU(nn.Module):
     def forward(self, x):
         e = self.emb(x)
         h, _ = self.gru(e)
-        logits = self.out(h)
-        return logits
+        return self.out(h)
 
 
 def quantize_row_int8(tensor: torch.Tensor):
@@ -1139,10 +955,49 @@ def quantize_row_int8(tensor: torch.Tensor):
     return scales, q
 
 
-def export_microlm_int8(model: SelfNormalizedGRU, out_path: Path):
+def export_microlm_v2(
+    model: SelfNormalizedGRU,
+    char_to_tok: dict,
+    en_lower_to_tok: dict,
+    out_path: Path,
+):
+    char_items = sorted((ord(ch), tid) for ch, tid in char_to_tok.items())
+    en_items = sorted((k.encode("ascii"), tid) for k, tid in en_lower_to_tok.items())
+
+    en_keys_blob = bytearray()
+    en_map_packed = bytearray()
+    for kb, tid in en_items:
+        off = len(en_keys_blob)
+        en_keys_blob.extend(kb)
+        en_map_packed.extend(struct.pack("<IHH", off, len(kb), tid))
+    en_keys_len = len(en_keys_blob)
+    while len(en_keys_blob) % 4 != 0:
+        en_keys_blob.append(0)
+
+    char_map_packed = bytearray()
+    for cp, tid in char_items:
+        char_map_packed.extend(struct.pack("<IHH", cp, tid, 0))
+
     with out_path.open("wb") as f:
-        f.write(b"DMITMLM1")
-        f.write(struct.pack("<IIIIII", 1, model.vocab_size, model.dim, 0, 0, 0))
+        f.write(b"DMITMLM2")
+        f.write(
+            struct.pack(
+                "<IIIIIIIIII",
+                2,
+                model.vocab_size,
+                model.dim,
+                model.num_layers,
+                len(char_items),
+                len(en_items),
+                en_keys_len,
+                0,
+                0,
+                0,
+            )
+        )
+        f.write(char_map_packed)
+        f.write(en_map_packed)
+        f.write(en_keys_blob)
 
         def write_qmat(t: torch.Tensor):
             scales, q = quantize_row_int8(t)
@@ -1150,19 +1005,37 @@ def export_microlm_int8(model: SelfNormalizedGRU, out_path: Path):
             f.write(q.tobytes())
 
         write_qmat(model.emb.weight)
-        write_qmat(model.gru.weight_ih_l0)
-        f.write(model.gru.bias_ih_l0.detach().cpu().float().numpy().tobytes())
-        write_qmat(model.gru.weight_hh_l0)
-        f.write(model.gru.bias_hh_l0.detach().cpu().float().numpy().tobytes())
+        for l in range(model.num_layers):
+            write_qmat(getattr(model.gru, f"weight_ih_l{l}"))
+            f.write(getattr(model.gru, f"bias_ih_l{l}").detach().cpu().float().numpy().tobytes())
+            write_qmat(getattr(model.gru, f"weight_hh_l{l}"))
+            f.write(getattr(model.gru, f"bias_hh_l{l}").detach().cpu().float().numpy().tobytes())
         write_qmat(model.out.weight)
         f.write(model.out.bias.detach().cpu().float().numpy().tobytes())
 
-    print(f"[export] wrote {out_path} ({out_path.stat().st_size / (1024*1024):.2f} MB)")
+    print(
+        f"[export] wrote DMITMLM2 {out_path} ({out_path.stat().st_size / (1024*1024):.2f} MB) "
+        f"| V={model.vocab_size} D={model.dim} L={model.num_layers} "
+        f"| chars={len(char_items):,} en={len(en_items):,}"
+    )
 
 
-def export_lexicon(entries, bigrams, out_path: Path):
-    # entries: list of (key_bytes, word_bytes, flags, syl_count, log_prob_q8, token_id)
-    # Sort strictly by (key_bytes ASC, log_prob_q8 DESC, word_bytes ASC)
+def export_lexicon_v2(
+    entries,
+    num_word_tokens: int,
+    bow_q8: list,
+    csr_bigrams: list,
+    out_path: Path,
+):
+    """
+    Export DMITLEX2 binary:
+      - entries sorted by (key_bytes ASC, log_prob_q8 DESC, word_bytes ASC)
+      - bow_q8[num_word_tokens] (4-byte padded)
+      - bigram_offsets[num_word_tokens + 1]
+      - bigrams[num_bigrams] = (next_tok: u16, log_prob_q8: i16)
+      - en_indices[num_en_indices] = u32 indices into entries sorted by (key_bytes ASC, log_prob_q8 DESC)
+      - keys_blob, words_blob
+    """
     entries.sort(key=lambda e: (e[0], -e[4], e[1]))
 
     keys_blob = bytearray()
@@ -1171,6 +1044,8 @@ def export_lexicon(entries, bigrams, out_path: Path):
     word_cache = {}
 
     packed_entries = bytearray()
+    en_indices = []
+    valid_idx = 0
     for key_b, word_b, flags, syl_count, lp_q8, tok_id in entries:
         if len(key_b) > 255 or len(word_b) > 255:
             continue
@@ -1197,56 +1072,89 @@ def export_lexicon(entries, bigrams, out_path: Path):
                 tok_id,
             )
         )
+        if (flags & FLAG_ENGLISH) != 0:
+            en_indices.append(valid_idx)
+        valid_idx += 1
 
-    num_entries = len(packed_entries) // 16
+    num_entries = valid_idx
 
-    # Sort bigrams by (prev_tok, next_tok)
-    bigrams_sorted = sorted(bigrams.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+    # Pack bow_q8 padded to 4 bytes
+    packed_bow = bytearray()
+    for b in bow_q8:
+        packed_bow.extend(struct.pack("<h", max(-32000, min(32000, b))))
+    while len(packed_bow) % 4 != 0:
+        packed_bow.append(0)
+
+    # Pack CSR bigrams grouped by prev_tok
+    by_prev = [[] for _ in range(num_word_tokens)]
+    for p_tok, n_tok, lp_q8 in csr_bigrams:
+        if 0 <= p_tok < num_word_tokens:
+            by_prev[p_tok].append((n_tok, lp_q8))
+
+    packed_offsets = bytearray()
     packed_bigrams = bytearray()
-    for (p_tok, n_tok), bonus_q8 in bigrams_sorted:
-        packed_bigrams.extend(
-            struct.pack("<HHhH", p_tok, n_tok, max(-32000, min(32000, bonus_q8)), 0)
-        )
-    num_bigrams = len(bigrams_sorted)
+    cur_off = 0
+    for p_tok in range(num_word_tokens):
+        packed_offsets.extend(struct.pack("<I", cur_off))
+        row = by_prev[p_tok]
+        if row:
+            row.sort(key=lambda x: x[0])
+            for n_tok, lp_q8 in row:
+                packed_bigrams.extend(
+                    struct.pack("<Hh", n_tok, max(-32000, min(32000, lp_q8)))
+                )
+            cur_off += len(row)
+    packed_offsets.extend(struct.pack("<I", cur_off))
+    num_bigrams = cur_off
+
+    packed_en_idx = struct.pack(f"<{len(en_indices)}I", *en_indices) if en_indices else b""
 
     with out_path.open("wb") as f:
-        f.write(b"DMITLEX1")
+        f.write(b"DMITLEX2")
         f.write(
             struct.pack(
-                "<IIIIII",
-                1,
+                "<IIIIIIIIII",
+                2,
                 num_entries,
+                num_word_tokens,
                 num_bigrams,
+                len(en_indices),
                 len(keys_blob),
                 len(words_blob),
+                0,
+                0,
                 0,
             )
         )
         f.write(packed_entries)
+        f.write(packed_bow)
+        f.write(packed_offsets)
         f.write(packed_bigrams)
+        f.write(packed_en_idx)
         f.write(keys_blob)
         f.write(words_blob)
 
     print(
-        f"[export] wrote {out_path} ({out_path.stat().st_size / (1024*1024):.2f} MB) "
-        f"| entries={num_entries:,} bigrams={num_bigrams:,}"
+        f"[export] wrote DMITLEX2 {out_path} ({out_path.stat().st_size / (1024*1024):.2f} MB) "
+        f"| entries={num_entries:,} word_toks={num_word_tokens:,} "
+        f"bigrams={num_bigrams:,} en_idx={len(en_indices):,}"
     )
 
 
 def main():
     t0 = time.time()
-    print(f"[forge] torch={torch.__version__} cuda={torch.cuda.is_available()}")
+    print(f"[forge-v2] torch={torch.__version__} cuda={torch.cuda.is_available()}")
     if torch.cuda.is_available():
-        print(f"[forge] GPU={torch.cuda.get_device_name(0)}")
+        print(f"[forge-v2] GPU={torch.cuda.get_device_name(0)}")
 
-    # 1. Fetch & parse rime-ice Chinese dictionaries with 8105 standard Simplified filtering
+    # 1. Fetch & parse rime-ice Chinese dictionaries (up to 6-char idioms!)
     cn_base_map = {}  # (key, word) -> (syl_count, weight)
-    cn_ext_map = {}   # (key, word) -> (syl_count, weight)
+    cn_ext_map = {}
     std_8105 = set()
 
     for fname, url in RIME_FILES:
         p = download_file(fname, url)
-        max_len = 1 if fname == "8105.dict.yaml" else 5
+        max_len = 1 if fname == "8105.dict.yaml" else 6
         parsed = parse_rime_dict(p, max_len=max_len)
         print(f"[parse] {fname}: {len(parsed):,} valid entries")
         if fname == "8105.dict.yaml":
@@ -1259,7 +1167,7 @@ def main():
         elif fname == "base.dict.yaml":
             for word, syls, weight in parsed:
                 key = "".join(syls)
-                if len(key) > 32 or not all(ch in std_8105 for ch in word):
+                if len(key) > 40 or not all(ch in std_8105 for ch in word):
                     continue
                 prev = cn_base_map.get((key, word))
                 if prev is None or weight > prev[1]:
@@ -1267,230 +1175,342 @@ def main():
         else:
             for word, syls, weight in parsed:
                 key = "".join(syls)
-                if len(key) > 32 or len(word) < 2 or not all(ch in std_8105 for ch in word):
+                if len(key) > 40 or len(word) < 2 or not all(ch in std_8105 for ch in word):
                     continue
                 prev = cn_ext_map.get((key, word))
                 if prev is None or weight > prev[1]:
                     cn_ext_map[(key, word)] = (len(syls), weight)
 
-    # 2. Load English + Tech/CLI vocabulary
+    # 2. Load FULL A-Z English + Tech/CLI vocabulary
     en_entries = load_english_base()
     en_lower_to_surf = {k: surf for k, (surf, _, _) in en_entries.items()}
     print(f"[lexicon] total English/Tech entries: {len(en_entries):,}")
 
-    # 2.5 Empirical calibration using strictly leak-free cleaned public multi-domain corpus!
+    # 3. Load & segment large strictly leak-free public multi-domain corpus
     public_clauses = load_clean_public_corpus(OUT_DIR / "clean_train_corpus.txt")
+    if not public_clauses:
+        raise RuntimeError(f"Missing {OUT_DIR / 'clean_train_corpus.txt'}; run build_public_corpus_and_benchmark.py first")
+
     valid_cn_all = {w for (_, w) in cn_base_map} | {w for (_, w) in cn_ext_map} | {w for w, _, _ in TECH_CN_BOOST}
     for w, _, _ in TECH_CN_BOOST:
         jieba.add_word(w, freq=50000)
 
     corpus_word_counts = collections.Counter()
-    public_tokenized = []
-    if public_clauses:
-        t_seg = time.time()
-        for cl in public_clauses:
-            toks = segment_clause_to_words(cl, valid_cn_all, en_lower_to_surf)
-            if len(toks) >= 2:
-                public_tokenized.append(toks)
-                corpus_word_counts.update(toks)
-        print(
-            f"[corpus] segmented {len(public_tokenized):,} real clauses into "
-            f"{len(corpus_word_counts):,} unique empirical words in {time.time() - t_seg:.1f}s"
-        )
+    en_emp_counts = collections.Counter()
+    public_word_seqs = []
 
-    # Admit ext.dict.yaml ONLY if empirically attested in the cleaned multi-domain public corpus (count >= 2)
-    # so fantasy/web-novel noise like "大魔" cannot pollute real candidates!
+    t_seg = time.time()
+    for idx, cl in enumerate(public_clauses):
+        toks = segment_clause_to_words(cl, valid_cn_all, en_lower_to_surf)
+        if len(toks) >= 2:
+            public_word_seqs.append(toks)
+            corpus_word_counts.update(toks)
+            for t in toks:
+                if t.isascii():
+                    en_emp_counts[t.lower()] += 1
+        if (idx + 1) % 400000 == 0:
+            print(f"[corpus] segmented {idx + 1:,} / {len(public_clauses):,} clauses ({time.time() - t_seg:.1f}s)")
+    print(
+        f"[corpus] segmented {len(public_word_seqs):,} real clauses into "
+        f"{len(corpus_word_counts):,} unique empirical words in {time.time() - t_seg:.1f}s"
+    )
+
+    # Admit ext.dict.yaml when attested in the 2M+ corpus (count >= 1) so real modern/wiki terms enter
     cn_map = dict(cn_base_map)
     ext_admitted = 0
     for (key, word), (sc, wt) in cn_ext_map.items():
         emp_c = corpus_word_counts.get(word, 0)
-        if not public_clauses or emp_c >= 2:
+        if emp_c >= 1:
             prev = cn_map.get((key, word))
-            capped_wt = max(min(wt, 25000), emp_c * 350)
+            capped_wt = max(min(wt, 20000), emp_c * 200)
             if prev is None or capped_wt > prev[1]:
                 cn_map[(key, word)] = (sc, capped_wt)
                 ext_admitted += 1
     print(f"[lexicon] empirically cleaned ext.dict.yaml: kept {ext_admitted:,} / {len(cn_ext_map):,} entries")
 
-    # Calibrate English word weights empirically from cleaned public corpus
-    # so common words (`document`, `response`, `interface`) outrank obscure words in prefix completion.
-    en_emp_counts = collections.Counter()
-    for cl in public_clauses:
-        for w in re.findall(r"[A-Za-z]{3,16}", cl):
-            en_emp_counts[w.lower()] += 1
+    # Calibrate English weights empirically + keep top 45k English words across ALL letters A-Z
     for k, (surf, wt, is_cli) in list(en_entries.items()):
         ec = en_emp_counts.get(k, 0)
         if ec > 0:
-            en_entries[k] = (surf, max(wt, min(95000, 1200 + ec * 240)), is_cli)
+            en_entries[k] = (surf, max(wt, min(95000, 1500 + ec * 180)), is_cli)
+    if len(en_entries) > 45000:
+        ranked_en = sorted(en_entries.items(), key=lambda kv: (-int(kv[1][2]), -kv[1][1], kv[0]))[:45000]
+        en_entries = dict(ranked_en)
+    print(f"[lexicon] retained {len(en_entries):,} A-Z English entries")
 
-    # Bayesian smoothed calibration blending rime-ice base weights with real multi-domain empirical counts.
-    # For polyphone chars/words (`没` mei vs mo, `还` hai vs huan), apportion empirical count by
-    # rime-ice reading share so rare readings never steal common readings' frequency!
+    # Bayesian smoothed calibration blending empirical segmented corpus counts with rime-ice prior
+    # Apportion polyphone empirical counts strictly by rime-ice reading share!
     word_base_sum = collections.defaultdict(float)
     for (_, word), (_, base_wt) in cn_map.items():
         word_base_sum[word] += float(base_wt)
 
-    total_emp = sum(corpus_word_counts.values()) + 1.0
+    total_emp = sum(c for w, c in corpus_word_counts.items() if not w.isascii()) + 1.0
     total_base = sum(wt for (_, wt) in cn_map.values()) + 1.0
+
     word_best_weight = {}
     calibrated_cn_map = {}
     for (key, word), (sc, base_wt) in cn_map.items():
         reading_share = float(base_wt) / max(1.0, word_base_sum[word])
         emp_cnt = corpus_word_counts.get(word, 0) * reading_share
-        if public_clauses:
-            p_emp = (emp_cnt + 0.25 * reading_share) / total_emp
-            p_base = (base_wt + 1.0) / total_base
-            blended_wt = max(1.0, (0.65 * p_emp + 0.35 * p_base) * total_base)
-        else:
-            blended_wt = float(base_wt)
-        calibrated_cn_map[(key, word)] = (sc, blended_wt)
-        if blended_wt > word_best_weight.get(word, 0.0):
-            word_best_weight[word] = blended_wt
+        p_emp = (emp_cnt + 0.15 * reading_share) / total_emp
+        p_base = (base_wt + 1.0) / total_base
+        # 80% real segmented corpus probability + 20% rime-ice prior -> true natural word frequencies!
+        p_blend = 0.80 * p_emp + 0.20 * p_base
+        calibrated_cn_map[(key, word)] = (sc, p_blend)
+        if p_blend > word_best_weight.get(word, 0.0):
+            word_best_weight[word] = p_blend
     cn_map = calibrated_cn_map
 
-    # Boost essential technical & modern daily words
+    # Gentle floor boost for essential modern/tech terms not frequent in general corpora
     for word, syls, weight in TECH_CN_BOOST:
         key = "".join(syls)
+        floor_p = (float(weight) / max(1.0, total_base)) * 0.65
         prev = cn_map.get((key, word))
-        new_w = max(float(weight), prev[1] if prev else 0.0)
-        cn_map[(key, word)] = (len(syls), new_w)
-        word_best_weight[word] = max(word_best_weight.get(word, 0.0), new_w)
+        new_p = max(floor_p, prev[1] if prev else 0.0)
+        cn_map[(key, word)] = (len(syls), new_p)
+        word_best_weight[word] = max(word_best_weight.get(word, 0.0), new_p)
 
-    # Retain all single chars, all everyday 2-char phrases (emp>=1 or base>=25), and top 110k 3-5-char phrases
-    single_cn = [(k, w, sc, wt) for (k, w), (sc, wt) in cn_map.items() if len(w) == 1]
+    # Retain ALL 8105 single chars, rich 2-char phrases, and top 180k 3-6 char phrases
+    single_cn = [(k, w, sc, p) for (k, w), (sc, p) in cn_map.items() if len(w) == 1]
     two_char_cn = [
-        (k, w, sc, wt)
-        for (k, w), (sc, wt) in cn_map.items()
-        if len(w) == 2 and (corpus_word_counts.get(w, 0) >= 1 or wt >= 30.0)
+        (k, w, sc, p)
+        for (k, w), (sc, p) in cn_map.items()
+        if len(w) == 2 and (corpus_word_counts.get(w, 0) >= 1 or p >= 2.0e-7)
     ]
-    longer_cn = [(k, w, sc, wt) for (k, w), (sc, wt) in cn_map.items() if len(w) >= 3]
+    longer_cn = [(k, w, sc, p) for (k, w), (sc, p) in cn_map.items() if len(w) >= 3]
     longer_cn.sort(key=lambda x: -x[3])
-    longer_cn = longer_cn[:110000]
+    longer_cn = longer_cn[:180000]
     all_cn = single_cn + two_char_cn + longer_cn
-    print(f"[lexicon] kept {len(single_cn):,} single chars + {len(two_char_cn):,} 2-char + {len(longer_cn):,} 3-5-char phrases")
+    print(
+        f"[lexicon] kept {len(single_cn):,} single chars + {len(two_char_cn):,} 2-char "
+        f"+ {len(longer_cn):,} 3-6-char phrases (total CN={len(all_cn):,})"
+    )
 
-    # 3. Assign Micro-LM token IDs (V = 16,384)
-    # 0=BOS, 1=UNK_CN, 2=UNK_EN, 3=NUM
-    word_to_tok = {}
+    # 4. Assign V2 Lexicon Word Token IDs (up to 65,535 -> 4x larger than V1!)
+    word_to_lex_tok = {}
     next_id = 4
 
-    # First reserve IDs for all curated tech/CLI & top English words (~2,200)
+    # Reserve ~3,500 IDs for curated Tech/CLI + top English words
     en_sorted = sorted(en_entries.items(), key=lambda kv: (-int(kv[1][2]), -kv[1][1], kv[0]))
-    for key, (surf, wt, is_cli) in en_sorted[:2200]:
-        if surf not in word_to_tok and next_id < VOCAB_SIZE:
-            word_to_tok[surf] = next_id
+    for key, (surf, wt, is_cli) in en_sorted[:3500]:
+        if surf not in word_to_lex_tok and next_id < LEX_WORD_VOCAB:
+            word_to_lex_tok[surf] = next_id
             next_id += 1
 
-    # Then all top single Chinese chars (top 5,000) and top Chinese words/tech terms to fill 16,384
-    cn_sorted_words = sorted(word_best_weight.items(), key=lambda kv: -kv[1])
+    # Reserve ALL 8,105 standard single Chinese characters (so 0 single chars are UNK in word-LM!)
+    for ch in sorted(std_8105):
+        if ch not in word_to_lex_tok and next_id < LEX_WORD_VOCAB:
+            word_to_lex_tok[ch] = next_id
+            next_id += 1
+
+    # Reserve all TECH_CN_BOOST
     for w, _, _ in TECH_CN_BOOST:
-        if w not in word_to_tok and next_id < VOCAB_SIZE:
-            word_to_tok[w] = next_id
+        if w not in word_to_lex_tok and next_id < LEX_WORD_VOCAB:
+            word_to_lex_tok[w] = next_id
             next_id += 1
-    for w, _ in cn_sorted_words:
-        if w not in word_to_tok and next_id < VOCAB_SIZE:
-            word_to_tok[w] = next_id
+
+    # Fill remaining up to 65,535 with highest-frequency Chinese words (empirical + prior)
+    cn_ranked = sorted(word_best_weight.items(), key=lambda kv: (-corpus_word_counts.get(kv[0], 0), -kv[1]))
+    for w, _ in cn_ranked:
+        if w not in word_to_lex_tok and next_id < LEX_WORD_VOCAB:
+            word_to_lex_tok[w] = next_id
             next_id += 1
-    print(f"[vocab] assigned {next_id:,} / {VOCAB_SIZE:,} tokens")
+    num_word_tokens = next_id
+    print(f"[lex-vocab] assigned {num_word_tokens:,} / {LEX_WORD_VOCAB:,} word token IDs")
 
-    # 4. Build training sentences & compute clean bigram transition bonuses
-    sentences = build_training_sentences(word_best_weight, en_entries, word_to_tok, public_tokenized=public_tokenized)
-    print(f"[corpus] generated {len(sentences):,} training sequences")
+    # 5. Compute True Kneser-Ney Bigram LM strictly from decontaminated real public corpus
+    #    (ZERO hardcoded test-sentence memorization!)
+    t_kn = time.time()
+    bi_counts = collections.Counter()
+    prev_total = collections.Counter()
+    prev_unique = collections.Counter()
+    cont_unique = collections.Counter()
 
-    bigram_counts = collections.Counter()
-    unigram_counts = collections.Counter()
-    for seq in sentences:
+    for seq in public_word_seqs:
         prev = TOK_BOS
-        for t in seq:
-            unigram_counts[t] += 1
-            if prev != TOK_UNK_CN and prev != TOK_UNK_EN and t != TOK_UNK_CN and t != TOK_UNK_EN:
-                bigram_counts[(prev, t)] += 1
-            prev = t
+        for w in seq:
+            tid = word_to_lex_tok.get(w, TOK_UNK_EN if w.isascii() else TOK_UNK_CN)
+            if prev != TOK_UNK_CN and prev != TOK_UNK_EN and tid != TOK_UNK_CN and tid != TOK_UNK_EN:
+                bi_counts[(prev, tid)] += 1
+            prev = tid
 
-    total_toks = sum(unigram_counts.values()) + 1
-    bigrams = {}
-    for (p_t, n_t), cnt in bigram_counts.most_common(45000):
-        if cnt < 3:
-            break
-        # Pointwise mutual information style transition bonus (clamped to [0.15, 4.5] nats)
-        p_xy = cnt / total_toks
-        p_x = (unigram_counts[p_t] + 10) / total_toks
-        p_y = (unigram_counts[n_t] + 10) / total_toks
-        pmi = math.log(max(1e-9, p_xy / (p_x * p_y)))
-        if pmi > 0.15:
-            bonus = min(4.5, pmi * 0.55)
-            bigrams[(p_t, n_t)] = int(round(bonus * 256.0))
+    # Compute exact Kneser-Ney statistics
+    for (p_t, n_t), cnt in bi_counts.items():
+        prev_total[p_t] += cnt
+        prev_unique[p_t] += 1
+        cont_unique[n_t] += 1
 
-    # 5. Prepare binary lexicon entries with calibrated unigram log-probs
-    cn_total_w = sum(wt for _, _, _, wt in all_cn) + 1.0
+    total_bi_types = max(1, sum(cont_unique.values()))
+    discount = 0.75
+
+    # Normalized unigram probability table for all lexicon entries (NO +1.15*(sc-1) hack!)
+    cn_p_sum = sum(p for _, _, _, p in all_cn) + 1e-12
+    tok_p_uni = {}
     lex_entries = []
-    for key, word, sc, wt in all_cn:
-        # Multi-char phrases get a natural word-cohesion boost so "良好的" beats 3 disconnected single chars
-        lp = math.log((wt + 1.0) / cn_total_w)
-        if sc >= 2:
-            lp += 1.15 * (sc - 1)
+    for key, word, sc, p in all_cn:
+        p_norm = max(1e-10, p / cn_p_sum)
+        lp = math.log(p_norm)
         flags = FLAG_CHINESE | (FLAG_MULTI_CHAR if sc >= 2 else 0)
-        tok_id = word_to_tok.get(word, TOK_UNK_CN)
+        tok_id = word_to_lex_tok.get(word, TOK_UNK_CN)
+        if tok_id not in tok_p_uni or p_norm > tok_p_uni[tok_id]:
+            tok_p_uni[tok_id] = p_norm
         lex_entries.append((key.encode("ascii"), word.encode("utf-8"), flags, sc, int(round(lp * 256.0)), tok_id))
 
     en_total_w = sum(wt for _, wt, _ in en_entries.values()) + 1.0
     for key, (surf, wt, is_cli) in en_entries.items():
-        # Calibrate English log-prob cleanly relative to Chinese syllable length
-        lp = math.log((wt + 1.0) / en_total_w) - 1.2
+        # Place English probabilities on a clean, comparable scale relative to Chinese tokens
+        p_en = (wt + 1.0) / en_total_w
+        lp = math.log(max(1e-10, p_en)) - 1.6
         if is_cli:
-            lp += 2.1
-        # Length scaling so valid multi-letter English words beat forced multi-char typo pinyin
-        lp += 0.45 * min(len(key), 8)
+            lp += 1.4
+        lp += 0.30 * min(len(key), 8)
         flags = FLAG_ENGLISH | (FLAG_TECH_CLI if is_cli else 0)
-        tok_id = word_to_tok.get(surf, TOK_UNK_EN)
+        tok_id = word_to_lex_tok.get(surf, TOK_UNK_EN)
+        p_en_eff = math.exp(max(-20.0, min(-0.5, lp)))
+        if tok_id not in tok_p_uni or p_en_eff > tok_p_uni[tok_id]:
+            tok_p_uni[tok_id] = p_en_eff
         lex_entries.append((key.encode("ascii"), surf.encode("utf-8"), flags, 0, int(round(lp * 256.0)), tok_id))
 
-    export_lexicon(lex_entries, bigrams, OUT_DIR / "dmit_lexicon.bin")
+    # Backoff weights bow[prev_tok] = ln(lambda(prev_tok))
+    bow_q8 = [0] * num_word_tokens
+    lambda_map = [0.5] * num_word_tokens
+    for p_t in range(num_word_tokens):
+        c_tot = prev_total.get(p_t, 0)
+        n_uniq = prev_unique.get(p_t, 0)
+        if c_tot > 0 and n_uniq > 0:
+            lam = (discount * n_uniq) / float(c_tot)
+            lam = max(0.02, min(0.95, lam))
+            lambda_map[p_t] = lam
+            bow_q8[p_t] = int(round(math.log(lam) * 256.0))
+        else:
+            lambda_map[p_t] = 1.0
+            bow_q8[p_t] = 0
 
-    # 6. Train Self-Normalized GRU Micro-LM on RTX 5090
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = SelfNormalizedGRU(VOCAB_SIZE, MODEL_DIM).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
+    # Keep top 1,100,000 word bigrams with count >= 2 (compact 4 bytes each = 4.4 MB!)
+    csr_bigrams = []
+    for (p_t, n_t), cnt in bi_counts.most_common(1_100_000):
+        if cnt < 2:
+            break
+        c_tot = prev_total[p_t]
+        lam = lambda_map[p_t]
+        p_cont = cont_unique[n_t] / float(total_bi_types)
+        p_u = tok_p_uni.get(n_t, 1e-7)
+        # Blend continuation prob with unigram prob for smooth Kneser-Ney interpolation
+        p_lower = 0.65 * p_cont + 0.35 * p_u
+        p_kn = max(0.0, cnt - discount) / float(c_tot) + lam * p_lower
+        lp_kn = math.log(max(1e-10, p_kn))
+        csr_bigrams.append((p_t, n_t, int(round(lp_kn * 256.0))))
 
-    # Pack sequences into fixed-length padded tensors (max_len = 14)
-    max_seq = 14
-    n_seqs = len(sentences)
-    x_arr = np.full((n_seqs, max_seq), TOK_BOS, dtype=np.int64)
-    y_arr = np.full((n_seqs, max_seq), -100, dtype=np.int64)
-    for i, seq in enumerate(sentences):
-        seq = seq[:max_seq]
+    print(
+        f"[kn-lm] built {len(csr_bigrams):,} CSR Kneser-Ney bigrams (from {len(bi_counts):,} observed types) "
+        f"in {time.time() - t_kn:.1f}s"
+    )
+    export_lexicon_v2(lex_entries, num_word_tokens, bow_q8, csr_bigrams, OUT_DIR / "dmit_lexicon.bin")
+
+    # 6. Build V2 0%-UNK Char+EN Hybrid Vocabulary for Micro-LM (`MLM_VOCAB_SIZE = 12,288`)
+    char_to_tok = {}
+    en_lower_to_tok = {}
+    mlm_next = 4
+
+    # First: ALL 8,105 standard Simplified Chinese characters (0.0% UNK on Chinese!)
+    for ch in sorted(std_8105):
+        if mlm_next < MLM_VOCAB_SIZE:
+            char_to_tok[ch] = mlm_next
+            mlm_next += 1
+
+    # Second: Fill remaining ~4,179 slots with curated Tech/CLI + top English words (lowercase keys)
+    for key, (surf, wt, is_cli) in en_sorted:
+        if mlm_next >= MLM_VOCAB_SIZE:
+            break
+        if key not in en_lower_to_tok:
+            en_lower_to_tok[key] = mlm_next
+            mlm_next += 1
+
+    print(
+        f"[mlm-vocab] assigned {mlm_next:,} / {MLM_VOCAB_SIZE:,} tokens "
+        f"({len(char_to_tok):,} CJK chars + {len(en_lower_to_tok):,} EN words)"
+    )
+
+    # 7. Encode ALL strictly decontaminated real public clauses (+ 3x real mixed CN+EN) into char+en token sequences
+    #    ZERO hardcoded test sentences!
+    t_enc = time.time()
+    rng = random.Random(20261221)
+    mlm_seqs = []
+    mixed_upsampled = 0
+    for cl in public_clauses:
+        ids = encode_clause_char_hybrid(cl, char_to_tok, en_lower_to_tok)
+        if 3 <= len(ids) <= 32:
+            mlm_seqs.append(ids)
+            if any(ch.isascii() and ch.isalpha() for ch in cl):
+                mlm_seqs.append(ids)
+                mlm_seqs.append(ids)
+                mixed_upsampled += 1
+    print(f"[mlm-data] upsampled {mixed_upsampled:,} real mixed CN+EN clauses 3x for bilingual fluency")
+
+    rng.shuffle(mlm_seqs)
+    n_seqs = len(mlm_seqs)
+    max_seq = 24
+    print(f"[mlm-data] encoded {n_seqs:,} char+en sequences in {time.time() - t_enc:.1f}s")
+
+    x_arr = np.full((n_seqs, max_seq), TOK_BOS, dtype=np.int32)
+    y_arr = np.full((n_seqs, max_seq), -100, dtype=np.int32)
+    for i, seq in enumerate(mlm_seqs):
+        s = seq[:max_seq]
         prev = TOK_BOS
-        for j, t in enumerate(seq):
+        for j, t in enumerate(s):
             x_arr[i, j] = prev
             y_arr[i, j] = t
             prev = t
 
-    split = int(n_seqs * 0.96)
+    split = int(n_seqs * 0.985)
     x_train = torch.from_numpy(x_arr[:split])
     y_train = torch.from_numpy(y_arr[:split])
-    x_val = torch.from_numpy(x_arr[split:]).to(device)
-    y_val = torch.from_numpy(y_arr[split:]).to(device)
+    x_val = torch.from_numpy(x_arr[split:])
+    y_val = torch.from_numpy(y_arr[split:])
 
-    batch_size = 1024
-    epochs = 8
-    alpha_sn = 0.15
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=3e-4)
+    # 8. Train V2 2-Layer 256-dim Self-Normalized Char+EN GRU on CUDA GPU (bf16 autocast!)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = device.type == "cuda"
+    model = SelfNormalizedGRU(MLM_VOCAB_SIZE, MLM_DIM, num_layers=MLM_LAYERS, dropout=0.1).to(device)
 
-    print(f"[train] training SelfNormalizedGRU(V={VOCAB_SIZE}, D={MODEL_DIM}) on {device} for {epochs} epochs ...")
+    batch_size = 512
+    epochs = 6
+    alpha_sn = 0.12
+    total_steps = epochs * ((split + batch_size - 1) // batch_size)
+    warmup_steps = max(200, total_steps // 20)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3.5e-3, weight_decay=1e-4)
+
+    def lr_lambda(step):
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+    print(
+        f"[train] SelfNormalizedGRU(V={MLM_VOCAB_SIZE}, D={MLM_DIM}, L={MLM_LAYERS}) "
+        f"on {device} | train={split:,} val={n_seqs - split:,} epochs={epochs} bs={batch_size} ..."
+    )
+
     for ep in range(1, epochs + 1):
+        ep_t0 = time.time()
         model.train()
         perm = torch.randperm(split)
         ep_ce = 0.0
         ep_sn = 0.0
         steps = 0
+
         for start in range(0, split, batch_size):
             idx = perm[start : start + batch_size]
-            xb = x_train[idx].to(device, non_blocking=True)
-            yb = y_train[idx].to(device, non_blocking=True)
+            xb = x_train[idx].to(device, dtype=torch.long, non_blocking=True)
+            yb = y_train[idx].to(device, dtype=torch.long, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            logits = model(xb)  # [B, T, V]
-            flat_logits = logits.reshape(-1, VOCAB_SIZE)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                logits = model(xb)
+            flat_logits = logits.reshape(-1, MLM_VOCAB_SIZE).float()
             flat_y = yb.reshape(-1)
             mask = flat_y != -100
             valid_logits = flat_logits[mask]
@@ -1504,59 +1524,64 @@ def main():
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
+            scheduler.step()
 
             ep_ce += ce_loss.item()
             ep_sn += log_z.abs().mean().item()
             steps += 1
 
-        # Validation
         model.eval()
         with torch.no_grad():
             v_ce = 0.0
             v_logz = 0.0
             v_cnt = 0
             for start in range(0, x_val.size(0), batch_size):
-                xb = x_val[start : start + batch_size]
-                yb = y_val[start : start + batch_size]
-                logits = model(xb).reshape(-1, VOCAB_SIZE)
+                xb = x_val[start : start + batch_size].to(device, dtype=torch.long)
+                yb = y_val[start : start + batch_size].to(device, dtype=torch.long)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    logits = model(xb)
+                fl = logits.reshape(-1, MLM_VOCAB_SIZE).float()
                 fy = yb.reshape(-1)
                 mask = fy != -100
-                vl = logits[mask]
+                vl = fl[mask]
                 vy = fy[mask]
                 lz = torch.logsumexp(vl, dim=-1)
                 tl = vl.gather(1, vy.unsqueeze(1)).squeeze(1)
                 v_ce += (lz - tl).sum().item()
                 v_logz += lz.abs().sum().item()
                 v_cnt += vy.numel()
+
         val_ppl = math.exp(min(20.0, v_ce / max(1, v_cnt)))
         val_abs_lz = v_logz / max(1, v_cnt)
-        scheduler.step()
         print(
-            f"[train] epoch {ep}/{epochs} | train_ce={ep_ce/steps:.3f} | "
-            f"val_ppl={val_ppl:.2f} | val_|logZ|={val_abs_lz:.3f}"
+            f"[train] epoch {ep}/{epochs} ({time.time() - ep_t0:.1f}s) | "
+            f"train_ce={ep_ce/steps:.3f} | val_ppl={val_ppl:.2f} | val_|logZ|={val_abs_lz:.3f}",
+            flush=True,
         )
 
-    # 7. Verify key semantic disambiguation directly on the trained model before export
+    # 9. Quick sanity check on key homophone / bilingual disambiguation before export
     model.eval()
     with torch.no_grad():
-        def score_next(ctx_words, cand_word):
-            ids = [TOK_BOS] + [word_to_tok.get(w, TOK_UNK_CN) for w in ctx_words]
-            inp = torch.tensor([ids], dtype=torch.long, device=device)
-            logits = model(inp)[0, -1]
-            cid = word_to_tok.get(cand_word, TOK_UNK_CN)
-            return logits[cid].item()
+        def score_sentence(text: str) -> float:
+            ids = encode_clause_char_hybrid(text, char_to_tok, en_lower_to_tok)
+            inp = torch.tensor([[TOK_BOS] + ids[:-1]], dtype=torch.long, device=device)
+            logits = model(inp)[0]
+            return sum(logits[i, t].item() for i, t in enumerate(ids))
 
-        s_mideng = score_next(["这个", "函数", "是"], "幂等")
-        s_mideng_alt = score_next(["这个", "函数", "是"], "迷瞪")
-        s_git_status = score_next(["git"], "status")
-        s_git_cn = score_next(["git"], "是")
-        print(
-            f"[verify] P(幂等|这个函数是)={s_mideng:.2f} vs P(迷瞪)={s_mideng_alt:.2f} | "
-            f"P(status|git)={s_git_status:.2f} vs P(是|git)={s_git_cn:.2f}"
-        )
+        pairs = [
+            ("喝下午茶会加重消化负担", "和下午茶回家中消化负担"),
+            ("意思是你们俩就做个夫妻吧", "意思是你们俩就做各服七八"),
+            ("你的眼睛就会被灼伤", "你的眼睛就会被桌上"),
+            ("我爱你", "我AI你"),
+            ("AI技术", "爱技术"),
+            ("这个函数是幂等的", "这个函数是迷瞪的"),
+        ]
+        for good, bad in pairs:
+            sg, sb = score_sentence(good), score_sentence(bad)
+            print(f"[verify] `{good}` ({sg:.2f}) vs `{bad}` ({sb:.2f}) | delta={sg - sb:+.2f}")
 
-    export_microlm_int8(model, OUT_DIR / "dmit_microlm_int8.bin")
-    print(f"[forge] ALL DONE in {time.time() - t0:.1f}s")
+    export_microlm_v2(model, char_to_tok, en_lower_to_tok, OUT_DIR / "dmit_microlm_int8.bin")
+    print(f"[forge-v2] ALL DONE in {time.time() - t0:.1f}s")
 
 
 if __name__ == "__main__":

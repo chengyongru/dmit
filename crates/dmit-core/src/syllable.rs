@@ -48,16 +48,16 @@ fn consonant_abbreviations(b: u8) -> &'static [&'static str] {
         b'l' => &["le", "la"],
         b'g' => &["ge"],
         b'k' => &["ke"],
-        b'h' => &["hai", "he"],
+        b'h' => &["hai", "he", "hen", "hao", "ha", "hui"],
         b'j' => &["jiu", "ji"],
         b'q' => &["qi", "qu"],
         b'x' => &["xi", "xu"],
-        b'z' => &["zai", "zi", "zen"],
+        b'z' => &["zai", "zi", "zen", "zhe", "zhi"],
         b'c' => &["ci"],
-        b's' => &["shi", "si", "shen"],
+        b's' => &["shi", "si", "shen", "shuo", "shang"],
         b'r' => &["ru", "re"],
-        b'w' => &["wo", "wen"],
-        b'y' => &["yi", "you"],
+        b'w' => &["wo", "wei", "wen"],
+        b'y' => &["yi", "you", "yao", "ye"],
         _ => &[],
     }
 }
@@ -69,6 +69,8 @@ pub struct SyllableMatch {
     /// Log-probability penalty (0.0 for exact canonical syllable; negative for typo tolerance).
     pub penalty: f32,
     pub is_transposed: bool,
+    /// True for accidental double-tap key bounce collapse (`keneeng -> ke+neng`).
+    pub is_double_tap: bool,
     /// True for single-consonant dropped-vowel expansion (valid only inside multi-syllable phrases).
     pub is_abbrev: bool,
 }
@@ -185,6 +187,7 @@ impl SyllableAutomaton {
                     end_pos: end,
                     penalty: 0.0,
                     is_transposed: false,
+                    is_double_tap: false,
                     is_abbrev: false,
                 });
             }
@@ -195,6 +198,7 @@ impl SyllableAutomaton {
                         end_pos: end,
                         penalty: pen,
                         is_transposed: pen < -0.5,
+                        is_double_tap: false,
                         is_abbrev: false,
                     });
                 }
@@ -228,13 +232,14 @@ impl SyllableAutomaton {
                         if collapsed_len == 2 && start == 0 && end == n {
                             continue;
                         }
-                        // Never collapse a real zero-initial syllable boundary like `da+an` (`答案`)
-                        // or `fa+an` (`法案`) into `dan`/`fan`.
-                        if seg[k] == b'a'
-                            && k >= 1
-                            && k + 2 < seg.len()
-                            && seg[k + 2] == b'n'
-                            && self.exact.contains(&input[start..start + k + 1])
+                        // Never collapse a real zero-initial boundary like `ma+a` (`吗啊` in `nishuodeguoqumaa`),
+                        // `ba+a`, `la+a`, `ta+a`, or `da+an` (`答案`) / `fa+an` (`法案`), while keeping
+                        // fast-typing double-tap recovery intact (`haao->hao`, `laai->lai`, `keneeng->ke+neng`).
+                        let left_part = &input[start..start + k + 1];
+                        let right_part = &input[start + k + 1..end];
+                        if self.exact.contains(left_part)
+                            && (right_part == "a"
+                                || (seg[k] == b'a' && right_part == "an"))
                         {
                             continue;
                         }
@@ -252,6 +257,7 @@ impl SyllableAutomaton {
                                         end_pos: end,
                                         penalty: pen,
                                         is_transposed: true,
+                                        is_double_tap: true,
                                         is_abbrev: false,
                                     });
                                 }
@@ -264,8 +270,18 @@ impl SyllableAutomaton {
 
         // Single-consonant dropped-vowel expansion (only usable inside multi-syllable dictionary phrases,
         // and only when immediately followed by another consonant, e.g. `b` before `s` in `doubshi`,
-        // never when followed by a vowel like `d` before `o` in `docume`).
-        if start + 1 < n
+        // never when followed by a vowel like `d` before `o` in `docume`, and NEVER tearing a valid
+        // Mandarin syllable coda (`-n` after a/e/i/u, `-g` after `n`, `-r` after `e`) into a phantom char
+        // like `huigun + gangcai` -> `hui + gu + n(i) + gangcai` = "回顾你刚才").
+        let is_coda_letter = start > 0
+            && match bytes[start] {
+                b'n' => matches!(bytes[start - 1], b'a' | b'e' | b'i' | b'u'),
+                b'g' => bytes[start - 1] == b'n',
+                b'r' => bytes[start - 1] == b'e',
+                _ => false,
+            };
+        if !is_coda_letter
+            && start + 1 < n
             && bytes[start].is_ascii_lowercase()
             && bytes[start + 1].is_ascii_lowercase()
             && !matches!(bytes[start + 1], b'a' | b'e' | b'i' | b'o' | b'u' | b'v')
@@ -276,6 +292,7 @@ impl SyllableAutomaton {
                     end_pos: start + 1,
                     penalty: -2.95,
                     is_transposed: true,
+                    is_double_tap: false,
                     is_abbrev: true,
                 });
             }

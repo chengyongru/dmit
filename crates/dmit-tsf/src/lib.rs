@@ -2,6 +2,7 @@
 //! lexicon & INT8 Micro-LM loader, and Windows 11 Immersive/Systray profile registration.
 
 pub mod candidate_ui;
+pub mod mode_bridge;
 pub mod tip;
 
 use dmit_core::DmitEngine;
@@ -23,7 +24,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{
     CoCreateInstance, IClassFactory, IClassFactory_Impl, CLSCTX_INPROC_SERVER,
 };
-use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
 };
@@ -33,8 +34,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD,
-    ITfCategoryMgr, ITfInputProcessorProfiles, ITfTextInputProcessor,
+    CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+    GUID_TFCAT_TIP_KEYBOARD, ITfCategoryMgr, ITfInputProcessorProfiles, ITfTextInputProcessor,
 };
 use windows_core::{implement, Interface, Ref, Result, BOOL, GUID, HRESULT};
 
@@ -58,6 +59,25 @@ const LANGID_ZH_CN: u16 = 0x0804;
 static DLL_HMODULE: AtomicIsize = AtomicIsize::new(0);
 static DLL_REF_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SHARED_ENGINE: OnceLock<std::result::Result<Arc<DmitEngine>, String>> = OnceLock::new();
+
+pub(crate) fn dll_hmodule() -> HMODULE {
+    let raw = DLL_HMODULE.load(Ordering::Relaxed);
+    if raw != 0 {
+        HMODULE(raw as *mut c_void)
+    } else {
+        unsafe { GetModuleHandleW(PCWSTR::null()).unwrap_or_default() }
+    }
+}
+
+pub(crate) fn inc_dll_ref() {
+    DLL_REF_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn dec_dll_ref() {
+    let _ = DLL_REF_COUNT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+        Some(cur.saturating_sub(1))
+    });
+}
 
 fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -119,7 +139,7 @@ fn mmap_readonly_static(path: &Path) -> std::result::Result<&'static [u8], Strin
     }
 }
 
-fn locate_data_dir() -> Option<PathBuf> {
+pub(crate) fn locate_data_dir() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("DMIT_DATA_DIR") {
         let p = PathBuf::from(env_dir);
         if p.join("dmit_lexicon.bin").exists() {
@@ -169,7 +189,7 @@ struct DmitClassFactory;
 
 impl Drop for DmitClassFactory {
     fn drop(&mut self) {
-        DLL_REF_COUNT.fetch_sub(1, Ordering::SeqCst);
+        dec_dll_ref();
     }
 }
 
@@ -197,9 +217,9 @@ impl IClassFactory_Impl for DmitClassFactory_Impl {
 
     fn LockServer(&self, flock: BOOL) -> Result<()> {
         if flock.as_bool() {
-            DLL_REF_COUNT.fetch_add(1, Ordering::SeqCst);
+            inc_dll_ref();
         } else {
-            DLL_REF_COUNT.fetch_sub(1, Ordering::SeqCst);
+            dec_dll_ref();
         }
         Ok(())
     }
@@ -231,7 +251,7 @@ pub unsafe extern "system" fn DllGetClassObject(
         if *rclsid != CLSID_DMIT_TIP {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
-        DLL_REF_COUNT.fetch_add(1, Ordering::SeqCst);
+        inc_dll_ref();
         let factory: IClassFactory = DmitClassFactory.into();
         factory.query(riid, ppv)
     }))
@@ -377,6 +397,7 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
                 GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
                 GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
                 GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+                GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
             ] {
                 let _ = cat_mgr.RegisterCategory(&CLSID_DMIT_TIP, &cat, &CLSID_DMIT_TIP);
             }
@@ -397,6 +418,7 @@ pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
                 GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
                 GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
                 GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+                GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
             ] {
                 let _ = cat_mgr.UnregisterCategory(&CLSID_DMIT_TIP, &cat, &CLSID_DMIT_TIP);
             }

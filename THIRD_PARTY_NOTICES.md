@@ -6,6 +6,8 @@ DMIT incorporates and derives compiled lexical frequency data and software depen
 
 - **rime-ice (雾凇拼音)**: https://github.com/iDvel/rime-ice
   - License: GPL-3.0 (used as source frequency wordlists when forging `data/dmit_lexicon.bin` via `scripts/forge_data_and_train.py`).
+- **google-10000-english**: https://github.com/first20hours/google-10000-english
+  - License: MIT (used for English frequency ranking when forging `data/dmit_lexicon.bin`).
 
 ## Rust Dependencies
 
