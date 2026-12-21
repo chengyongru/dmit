@@ -304,7 +304,8 @@ impl Lexicon {
         lo < b_hi && self.key_bytes(&entries[lo]).starts_with(target)
     }
 
-    /// Look up prefix-matched English completions (e.g. `komoreb` -> `komorebi`).
+    /// Look up prefix-matched English completions (e.g. `docume` -> `document`, `documents`),
+    /// ranked by frequency and brevity rather than raw alphabetical order.
     pub fn lookup_english_prefix<'a>(
         &'a self,
         prefix: &str,
@@ -318,18 +319,35 @@ impl Lexicon {
         }
         let (mut idx, b_hi) = self.lower_bound_in_bucket(entries, target);
         let mut scanned = 0usize;
-        while idx < b_hi && scanned < 256 && out.len() < max_results {
-            let kb = self.key_bytes(&entries[idx]);
+        let mut candidates: Vec<(f32, LexItem<'a>)> = Vec::with_capacity(32);
+
+        while idx < b_hi && scanned < 1024 {
+            let e = &entries[idx];
+            let kb = self.key_bytes(e);
             if !kb.starts_with(target) {
                 break;
             }
-            if (entries[idx].flags & FLAG_ENGLISH) != 0 {
-                if let Some(item) = self.decode_entry(&entries[idx]) {
-                    out.push(item);
+            if kb.len() > target.len() && (e.flags & FLAG_ENGLISH) != 0 {
+                if let Some(item) = self.decode_entry(e) {
+                    let extra_len = (kb.len() - target.len()) as f32;
+                    let rank_score = item.log_prob - 0.18 * extra_len;
+                    if !candidates.iter().any(|(_, prev)| prev.key == item.key) {
+                        candidates.push((rank_score, item));
+                    }
                 }
             }
             idx += 1;
             scanned += 1;
+        }
+
+        candidates.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.key.len().cmp(&b.1.key.len()))
+                .then_with(|| a.1.key.cmp(b.1.key))
+        });
+
+        for (_, item) in candidates.into_iter().take(max_results) {
+            out.push(item);
         }
     }
 

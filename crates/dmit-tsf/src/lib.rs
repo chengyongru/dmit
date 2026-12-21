@@ -1,4 +1,4 @@
-//! DMIT Windows 11 TSF DLL — Panic-guarded COM entrypoints, read-only OS shared memory-mapped
+//! DMIT Windows 11 TSF DLL - Panic-guarded COM entrypoints, read-only OS shared memory-mapped
 //! lexicon & INT8 Micro-LM loader, and Windows 11 Immersive/Systray profile registration.
 
 pub mod candidate_ui;

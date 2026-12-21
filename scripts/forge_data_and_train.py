@@ -18,6 +18,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import jieba
 import numpy as np
 import torch
 import torch.nn as nn
@@ -251,6 +252,11 @@ TECH_AND_CLI_WORDS = [
     ("refactor", "refactor", 55000, True),
     ("docs", "docs", 55000, True),
     ("chore", "chore", 45000, True),
+    ("ai", "AI", 90000, True),
+    ("id", "ID", 80000, True),
+    ("os", "OS", 75000, True),
+    ("ip", "IP", 75000, True),
+    ("io", "IO", 68000, True),
     ("api", "API", 95000, True),
     ("sdk", "SDK", 65000, True),
     ("cli", "CLI", 75000, True),
@@ -520,16 +526,16 @@ TECH_AND_CLI_WORDS = [
     ("chatgpt", "ChatGPT", 75000, True),
     ("web", "Web", 65000, True),
     ("webui", "WebUI", 70000, True),
-    ("app", "App", 75000, False),
-    ("ios", "iOS", 65000, False),
-    ("android", "Android", 65000, False),
+    ("app", "App", 82000, True),
+    ("ios", "iOS", 72000, True),
+    ("android", "Android", 70000, True),
     ("iphone", "iPhone", 70000, False),
     ("ipad", "iPad", 65000, False),
-    ("mac", "Mac", 70000, False),
+    ("mac", "Mac", 72000, True),
     ("macbook", "MacBook", 65000, False),
     ("wifi", "WiFi", 65000, False),
-    ("pdf", "PDF", 70000, False),
-    ("ppt", "PPT", 65000, False),
+    ("pdf", "PDF", 80000, True),
+    ("ppt", "PPT", 70000, True),
     ("excel", "Excel", 65000, False),
     ("word", "Word", 65000, False),
     ("markdown", "Markdown", 70000, True),
@@ -725,6 +731,7 @@ TECH_CN_BOOST = [
     ("延迟", ["yan", "chi"], 65000),
     ("延时", ["yan", "shi"], 50000),
     ("吞吐量", ["tun", "tu", "liang"], 45000),
+    ("打包", ["da", "bao"], 65000),
     ("安装包", ["an", "zhuang", "bao"], 65000),
     ("注册表", ["zhu", "ce", "biao"], 50000),
     ("快捷键", ["kuai", "jie", "jian"], 65000),
@@ -788,6 +795,19 @@ TECH_CN_BOOST = [
     ("切换", ["qie", "huan"], 75000),
     ("生产级别", ["sheng", "chan", "ji", "bie"], 50000),
     ("验证", ["yan", "zheng"], 75000),
+    ("极速", ["ji", "su"], 55000),
+    ("打磨", ["da", "mo"], 58000),
+    ("打磨一下", ["da", "mo", "yi", "xia"], 95000),
+    ("补全", ["bu", "quan"], 55000),
+    ("自动补全", ["zi", "dong", "bu", "quan"], 48000),
+    ("单词", ["dan", "ci"], 75000),
+    ("可能", ["ke", "neng"], 150000),
+    ("都不是", ["dou", "bu", "shi"], 120000),
+    ("很重要", ["hen", "zhong", "yao"], 85000),
+    ("重要", ["zhong", "yao"], 110000),
+    ("还是要", ["hai", "shi", "yao"], 85000),
+    ("还是", ["hai", "shi"], 125000),
+    ("一下", ["yi", "xia"], 280000),
     ("极端场景", ["ji", "duan", "chang", "jing"], 45000),
     ("日常", ["ri", "chang"], 75000),
 ]
@@ -844,10 +864,48 @@ def load_english_base():
     return en_entries
 
 
-def build_training_sentences(cn_words, en_entries, word_to_tok):
-    """Build a diverse, realistic bilingual Chinese + Tech-English + CLI corpus (~260k sentences)."""
+def load_clean_public_corpus(path: Path):
+    """Load strictly leak-free cleaned public multi-domain clauses."""
+    if not path.exists():
+        return []
+    lines = []
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if s:
+                lines.append(s)
+    print(f"[corpus] loaded {len(lines):,} cleaned public multi-domain clauses from {path.name}")
+    return lines
+
+
+def segment_clause_to_words(clause: str, valid_cn_words: set, en_lower_to_surf: dict):
+    """Segment a mixed CN+EN clause into lexicon-aligned word tokens using jieba + English regex."""
+    tokens = []
+    for part in re.findall(r"[\u4e00-\u9fff]+|[A-Za-z][A-Za-z0-9.+-]{1,15}", clause):
+        if "\u4e00" <= part[0] <= "\u9fff":
+            for w in jieba.cut(part, cut_all=False):
+                if w in valid_cn_words:
+                    tokens.append(w)
+                else:
+                    for ch in w:
+                        tokens.append(ch)
+        else:
+            kl = part.lower()
+            tokens.append(en_lower_to_surf.get(kl, part))
+    return tokens
+
+
+def build_training_sentences(cn_words, en_entries, word_to_tok, public_tokenized=None):
+    """Build real multi-domain public training sequences + curated bilingual/CLI disambiguation probes."""
     rng = random.Random(20261221)
     sentences = []
+
+    if public_tokenized:
+        for toks in public_tokenized:
+            ids = [word_to_tok.get(w, TOK_UNK_EN if w.isascii() else TOK_UNK_CN) for w in toks]
+            if len(ids) >= 2:
+                sentences.append(ids)
+        print(f"[corpus] added {len(sentences):,} real cleaned public multi-domain training sequences")
 
     # Group Chinese words by frequency rank for natural collocation sampling
     cn_ranked = [w for w, _ in sorted(cn_words.items(), key=lambda kv: -kv[1]) if w in word_to_tok]
@@ -875,6 +933,11 @@ def build_training_sentences(cn_words, en_entries, word_to_tok):
         ["捕获", "指针", "异常"],
         ["一场", "大雨"],
         ["下班", "回家"],
+        ["打磨", "一下", "UI"],
+        ["还是要", "打磨", "一下", "UI"],
+        ["可能", "都不是", "很重要"],
+        ["单词", "自动补全"],
+        ["没有", "补全", "单词", "的", "功能"],
         ["释放", "文件", "句柄"],
         ["这个", "句柄", "没有", "关闭"],
         ["编译", "通过", "了"],
@@ -971,14 +1034,15 @@ def build_training_sentences(cn_words, en_entries, word_to_tok):
         ["release", "build"],
     ]
 
-    # Repeat gold patterns strongly so the Micro-LM firmly encodes tech/bilingual/CLI priors
-    for _ in range(400):
+    # Repeat gold patterns cleanly so key technical/bilingual/CLI collocations stay crisp
+    gold_reps = 220 if public_tokenized else 400
+    for _ in range(gold_reps):
         for pat in gold_patterns:
             toks = [word_to_tok.get(w, TOK_UNK_EN if w.isascii() else TOK_UNK_CN) for w in pat]
             if len(toks) >= 2:
                 sentences.append(toks)
 
-    # 2. Compositional Chinese + Mixed Tech sentence templates
+    # 2. Compositional Chinese + Mixed Tech sentence templates (small supplement when real public corpus is present)
     subjects = ["我", "我们", "你", "他", "系统", "程序", "引擎", "模型", "输入法", "终端", "代码", "服务", "客户端", "浏览器"]
     verbs_cn = ["写", "看", "用", "修", "改", "测", "跑", "查", "加", "删", "加载", "编译", "提交", "合并", "回滚", "配置", "调试", "部署", "优化", "验证", "支持", "解决", "保存", "上传", "打开", "关闭", "切换"]
     objs_cn = ["代码", "问题", "配置", "文件", "接口", "分支", "仓库", "内存", "线程", "协程", "指针", "句柄", "延迟", "权重", "模型", "词库", "候选框", "白名单", "安装包", "程序", "电脑", "想法", "东西", "功能", "架构", "逻辑", "数据", "缓存", "体验", "状态", "网络", "日志"]
@@ -991,7 +1055,8 @@ def build_training_sentences(cn_words, en_entries, word_to_tok):
             return word_to_tok[w]
         return TOK_UNK_EN if w.isascii() else TOK_UNK_CN
 
-    for _ in range(120000):
+    synth_count = 35000 if public_tokenized else 120000
+    for _ in range(synth_count):
         mode = rng.random()
         if mode < 0.42:
             # Natural Chinese sentence
@@ -1174,47 +1239,135 @@ def main():
     if torch.cuda.is_available():
         print(f"[forge] GPU={torch.cuda.get_device_name(0)}")
 
-    # 1. Fetch & parse rime-ice Chinese dictionaries
-    cn_map = {}  # (key, word) -> (syl_count, weight)
-    word_best_weight = {}
+    # 1. Fetch & parse rime-ice Chinese dictionaries with 8105 standard Simplified filtering
+    cn_base_map = {}  # (key, word) -> (syl_count, weight)
+    cn_ext_map = {}   # (key, word) -> (syl_count, weight)
+    std_8105 = set()
 
     for fname, url in RIME_FILES:
         p = download_file(fname, url)
         max_len = 1 if fname == "8105.dict.yaml" else 5
         parsed = parse_rime_dict(p, max_len=max_len)
         print(f"[parse] {fname}: {len(parsed):,} valid entries")
-        for word, syls, weight in parsed:
-            key = "".join(syls)
-            if len(key) > 32:
-                continue
-            # Keep single chars unconditionally; keep multi-char phrases with decent frequency
-            if len(word) > 1 and fname == "ext.dict.yaml" and weight < 120:
-                continue
-            prev = cn_map.get((key, word))
-            if prev is None or weight > prev[1]:
-                cn_map[(key, word)] = (len(syls), weight)
-            if weight > word_best_weight.get(word, 0):
-                word_best_weight[word] = weight
-
-    # Boost essential technical & daily words so clean modern vocab always outranks obscure slang
-    for word, syls, weight in TECH_CN_BOOST:
-        key = "".join(syls)
-        prev = cn_map.get((key, word))
-        new_w = max(weight, prev[1] if prev else 0)
-        cn_map[(key, word)] = (len(syls), new_w)
-        word_best_weight[word] = max(word_best_weight.get(word, 0), new_w)
-
-    # Prune Chinese dictionary to top ~115k entries (all single chars + top phrases) to keep binary compact & clean
-    single_cn = [(k, w, sc, wt) for (k, w), (sc, wt) in cn_map.items() if len(w) == 1]
-    multi_cn = [(k, w, sc, wt) for (k, w), (sc, wt) in cn_map.items() if len(w) > 1]
-    multi_cn.sort(key=lambda x: -x[3])
-    multi_cn = multi_cn[:105000]
-    all_cn = single_cn + multi_cn
-    print(f"[lexicon] kept {len(single_cn):,} single chars + {len(multi_cn):,} multi-char phrases")
+        if fname == "8105.dict.yaml":
+            for word, syls, weight in parsed:
+                std_8105.add(word)
+                key = "".join(syls)
+                prev = cn_base_map.get((key, word))
+                if prev is None or weight > prev[1]:
+                    cn_base_map[(key, word)] = (len(syls), weight)
+        elif fname == "base.dict.yaml":
+            for word, syls, weight in parsed:
+                key = "".join(syls)
+                if len(key) > 32 or not all(ch in std_8105 for ch in word):
+                    continue
+                prev = cn_base_map.get((key, word))
+                if prev is None or weight > prev[1]:
+                    cn_base_map[(key, word)] = (len(syls), weight)
+        else:
+            for word, syls, weight in parsed:
+                key = "".join(syls)
+                if len(key) > 32 or len(word) < 2 or not all(ch in std_8105 for ch in word):
+                    continue
+                prev = cn_ext_map.get((key, word))
+                if prev is None or weight > prev[1]:
+                    cn_ext_map[(key, word)] = (len(syls), weight)
 
     # 2. Load English + Tech/CLI vocabulary
     en_entries = load_english_base()
+    en_lower_to_surf = {k: surf for k, (surf, _, _) in en_entries.items()}
     print(f"[lexicon] total English/Tech entries: {len(en_entries):,}")
+
+    # 2.5 Empirical calibration using strictly leak-free cleaned public multi-domain corpus!
+    public_clauses = load_clean_public_corpus(OUT_DIR / "clean_train_corpus.txt")
+    valid_cn_all = {w for (_, w) in cn_base_map} | {w for (_, w) in cn_ext_map} | {w for w, _, _ in TECH_CN_BOOST}
+    for w, _, _ in TECH_CN_BOOST:
+        jieba.add_word(w, freq=50000)
+
+    corpus_word_counts = collections.Counter()
+    public_tokenized = []
+    if public_clauses:
+        t_seg = time.time()
+        for cl in public_clauses:
+            toks = segment_clause_to_words(cl, valid_cn_all, en_lower_to_surf)
+            if len(toks) >= 2:
+                public_tokenized.append(toks)
+                corpus_word_counts.update(toks)
+        print(
+            f"[corpus] segmented {len(public_tokenized):,} real clauses into "
+            f"{len(corpus_word_counts):,} unique empirical words in {time.time() - t_seg:.1f}s"
+        )
+
+    # Admit ext.dict.yaml ONLY if empirically attested in the cleaned multi-domain public corpus (count >= 2)
+    # so fantasy/web-novel noise like "大魔" cannot pollute real candidates!
+    cn_map = dict(cn_base_map)
+    ext_admitted = 0
+    for (key, word), (sc, wt) in cn_ext_map.items():
+        emp_c = corpus_word_counts.get(word, 0)
+        if not public_clauses or emp_c >= 2:
+            prev = cn_map.get((key, word))
+            capped_wt = max(min(wt, 25000), emp_c * 350)
+            if prev is None or capped_wt > prev[1]:
+                cn_map[(key, word)] = (sc, capped_wt)
+                ext_admitted += 1
+    print(f"[lexicon] empirically cleaned ext.dict.yaml: kept {ext_admitted:,} / {len(cn_ext_map):,} entries")
+
+    # Calibrate English word weights empirically from cleaned public corpus
+    # so common words (`document`, `response`, `interface`) outrank obscure words in prefix completion.
+    en_emp_counts = collections.Counter()
+    for cl in public_clauses:
+        for w in re.findall(r"[A-Za-z]{3,16}", cl):
+            en_emp_counts[w.lower()] += 1
+    for k, (surf, wt, is_cli) in list(en_entries.items()):
+        ec = en_emp_counts.get(k, 0)
+        if ec > 0:
+            en_entries[k] = (surf, max(wt, min(95000, 1200 + ec * 240)), is_cli)
+
+    # Bayesian smoothed calibration blending rime-ice base weights with real multi-domain empirical counts.
+    # For polyphone chars/words (`没` mei vs mo, `还` hai vs huan), apportion empirical count by
+    # rime-ice reading share so rare readings never steal common readings' frequency!
+    word_base_sum = collections.defaultdict(float)
+    for (_, word), (_, base_wt) in cn_map.items():
+        word_base_sum[word] += float(base_wt)
+
+    total_emp = sum(corpus_word_counts.values()) + 1.0
+    total_base = sum(wt for (_, wt) in cn_map.values()) + 1.0
+    word_best_weight = {}
+    calibrated_cn_map = {}
+    for (key, word), (sc, base_wt) in cn_map.items():
+        reading_share = float(base_wt) / max(1.0, word_base_sum[word])
+        emp_cnt = corpus_word_counts.get(word, 0) * reading_share
+        if public_clauses:
+            p_emp = (emp_cnt + 0.25 * reading_share) / total_emp
+            p_base = (base_wt + 1.0) / total_base
+            blended_wt = max(1.0, (0.65 * p_emp + 0.35 * p_base) * total_base)
+        else:
+            blended_wt = float(base_wt)
+        calibrated_cn_map[(key, word)] = (sc, blended_wt)
+        if blended_wt > word_best_weight.get(word, 0.0):
+            word_best_weight[word] = blended_wt
+    cn_map = calibrated_cn_map
+
+    # Boost essential technical & modern daily words
+    for word, syls, weight in TECH_CN_BOOST:
+        key = "".join(syls)
+        prev = cn_map.get((key, word))
+        new_w = max(float(weight), prev[1] if prev else 0.0)
+        cn_map[(key, word)] = (len(syls), new_w)
+        word_best_weight[word] = max(word_best_weight.get(word, 0.0), new_w)
+
+    # Retain all single chars, all everyday 2-char phrases (emp>=1 or base>=25), and top 110k 3-5-char phrases
+    single_cn = [(k, w, sc, wt) for (k, w), (sc, wt) in cn_map.items() if len(w) == 1]
+    two_char_cn = [
+        (k, w, sc, wt)
+        for (k, w), (sc, wt) in cn_map.items()
+        if len(w) == 2 and (corpus_word_counts.get(w, 0) >= 1 or wt >= 30.0)
+    ]
+    longer_cn = [(k, w, sc, wt) for (k, w), (sc, wt) in cn_map.items() if len(w) >= 3]
+    longer_cn.sort(key=lambda x: -x[3])
+    longer_cn = longer_cn[:110000]
+    all_cn = single_cn + two_char_cn + longer_cn
+    print(f"[lexicon] kept {len(single_cn):,} single chars + {len(two_char_cn):,} 2-char + {len(longer_cn):,} 3-5-char phrases")
 
     # 3. Assign Micro-LM token IDs (V = 16,384)
     # 0=BOS, 1=UNK_CN, 2=UNK_EN, 3=NUM
@@ -1241,7 +1394,7 @@ def main():
     print(f"[vocab] assigned {next_id:,} / {VOCAB_SIZE:,} tokens")
 
     # 4. Build training sentences & compute clean bigram transition bonuses
-    sentences = build_training_sentences(word_best_weight, en_entries, word_to_tok)
+    sentences = build_training_sentences(word_best_weight, en_entries, word_to_tok, public_tokenized=public_tokenized)
     print(f"[corpus] generated {len(sentences):,} training sequences")
 
     bigram_counts = collections.Counter()
@@ -1256,10 +1409,10 @@ def main():
 
     total_toks = sum(unigram_counts.values()) + 1
     bigrams = {}
-    for (p_t, n_t), cnt in bigram_counts.most_common(120000):
+    for (p_t, n_t), cnt in bigram_counts.most_common(45000):
         if cnt < 3:
             break
-        # Pointwise mutual information style transition bonus (clamped to [0.1, 4.5] nats)
+        # Pointwise mutual information style transition bonus (clamped to [0.15, 4.5] nats)
         p_xy = cnt / total_toks
         p_x = (unigram_counts[p_t] + 10) / total_toks
         p_y = (unigram_counts[n_t] + 10) / total_toks
@@ -1319,8 +1472,9 @@ def main():
     y_val = torch.from_numpy(y_arr[split:]).to(device)
 
     batch_size = 1024
-    epochs = 6
+    epochs = 8
     alpha_sn = 0.15
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=3e-4)
 
     print(f"[train] training SelfNormalizedGRU(V={VOCAB_SIZE}, D={MODEL_DIM}) on {device} for {epochs} epochs ...")
     for ep in range(1, epochs + 1):
@@ -1376,6 +1530,7 @@ def main():
                 v_cnt += vy.numel()
         val_ppl = math.exp(min(20.0, v_ce / max(1, v_cnt)))
         val_abs_lz = v_logz / max(1, v_cnt)
+        scheduler.step()
         print(
             f"[train] epoch {ep}/{epochs} | train_ce={ep_ce/steps:.3f} | "
             f"val_ppl={val_ppl:.2f} | val_|logZ|={val_abs_lz:.3f}"

@@ -1,23 +1,33 @@
-//! DMIT Workbench — Native Windows 11 live typing testbed + `--verify-production` gate.
+//! DMIT Workbench - Gloss-aligned Windows 11 native typing testbed +
+//! `--verify-production` gate + `--benchmark` 6-track public recall evaluator +
+//! `--render-ui-preview` Light/Dark Direct2D Liquid Glass visual verifier.
 
 use dmit_core::{DmitEngine, DmitSession, KeyAction, KeyInput};
-use dmit_tsf::candidate_ui::CandidatePopup;
+use dmit_tsf::candidate_ui::{CandidatePopup, UiTheme};
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
     InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
-    SRCCOPY, TRANSPARENT,
+    DT_WORDBREAK, FF_DONTCARE, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_1, VK_RETURN, VK_RIGHT,
     VK_SPACE, VK_TAB, VK_UP,
@@ -26,7 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW, LoadCursorW,
     PostQuitMessage, RegisterClassExW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_IBEAM, MSG, SW_SHOW, WM_CHAR,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_SETTINGCHANGE, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 fn locate_data_dir() -> PathBuf {
@@ -52,6 +63,192 @@ fn locate_data_dir() -> PathBuf {
     PathBuf::from("data")
 }
 
+fn edit_distance_chars(a: &str, b: &str) -> usize {
+    let va: Vec<char> = a.chars().collect();
+    let vb: Vec<char> = b.chars().collect();
+    let m = va.len();
+    let n = vb.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(!va[i - 1].eq_ignore_ascii_case(&vb[j - 1]));
+            curr[j] = (prev[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+fn normalize_cmp(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch != ' ' {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct TrackMetrics {
+    total: usize,
+    hit1: usize,
+    hit3: usize,
+    hit5: usize,
+    mrr_sum: f64,
+    char_acc_sum: f64,
+    lat_us: Vec<u64>,
+    sample_misses: Vec<(String, String, String)>,
+}
+
+fn run_public_benchmark(engine: Arc<DmitEngine>, bench_path: &Path) -> Result<(), String> {
+    let content = std::fs::read_to_string(bench_path)
+        .map_err(|e| format!("failed to read benchmark {}: {e}", bench_path.display()))?;
+    let mut sess = DmitSession::new(engine.clone());
+
+    let mut by_track: BTreeMap<String, TrackMetrics> = BTreeMap::new();
+    let mut all_lats: Vec<u64> = Vec::new();
+    let mut total_all = 0usize;
+    let mut hit1_all = 0usize;
+    let mut hit3_all = 0usize;
+    let mut hit5_all = 0usize;
+    let mut mrr_all = 0.0f64;
+    let mut cacc_all = 0.0f64;
+
+    let t_start = Instant::now();
+    for line in content.lines() {
+        let mut parts = line.split('\t');
+        let Some(track) = parts.next() else { continue };
+        let Some(raw_keys) = parts.next() else { continue };
+        let Some(target) = parts.next() else { continue };
+        if raw_keys.is_empty() || target.is_empty() {
+            continue;
+        }
+
+        sess.on_focus_change();
+        let cands = sess.decode_now(raw_keys);
+        let lat = sess.last_decode_us();
+
+        let tgt_norm = normalize_cmp(target);
+        let rank_opt = cands
+            .iter()
+            .take(5)
+            .position(|c| normalize_cmp(&c.text) == tgt_norm);
+
+        let top1_text = cands.first().map(|c| c.text.as_str()).unwrap_or("");
+        let top1_norm = normalize_cmp(top1_text);
+
+        // For `en_prefix` track, primary goal is Recall@5 completion (candidate 1 is verbatim prefix)
+        let is_prefix_track = track == "en_prefix";
+        let char_acc = if is_prefix_track {
+            if rank_opt.is_some() { 1.0 } else { 0.0 }
+        } else {
+            let max_len = top1_norm.chars().count().max(tgt_norm.chars().count()).max(1);
+            let ed = edit_distance_chars(&top1_norm, &tgt_norm);
+            (1.0 - (ed as f64 / max_len as f64)).max(0.0)
+        };
+
+        let tm = by_track.entry(track.to_string()).or_default();
+        tm.total += 1;
+        tm.lat_us.push(lat);
+        all_lats.push(lat);
+
+        if let Some(r) = rank_opt {
+            if r == 0 || (is_prefix_track && r <= 1) {
+                tm.hit1 += 1;
+                hit1_all += 1;
+            }
+            if r < 3 {
+                tm.hit3 += 1;
+                hit3_all += 1;
+            }
+            if r < 5 {
+                tm.hit5 += 1;
+                hit5_all += 1;
+            }
+            let rr = 1.0 / ((r + 1) as f64);
+            tm.mrr_sum += rr;
+            mrr_all += rr;
+        } else if tm.sample_misses.len() < 5 {
+            tm.sample_misses.push((
+                raw_keys.to_string(),
+                target.to_string(),
+                top1_text.to_string(),
+            ));
+        }
+
+        tm.char_acc_sum += char_acc;
+        cacc_all += char_acc;
+        total_all += 1;
+    }
+    let elapsed_s = t_start.elapsed().as_secs_f64();
+
+    println!(
+        "\n[DMIT Public Recall Benchmark] samples={} | lexicon={} entries, {} bigrams | elapsed={:.2}s\n",
+        total_all,
+        engine.lexicon.num_entries(),
+        engine.lexicon.num_bigrams(),
+        elapsed_s
+    );
+    println!("| Track | N | Recall@1 | Recall@3 | Recall@5 | MRR@5 | CharAcc | P50 (ms) | P99 (ms) |");
+    println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+
+    for (track, tm) in &mut by_track {
+        tm.lat_us.sort_unstable();
+        let n = tm.total.max(1) as f64;
+        let p50 = tm.lat_us[tm.lat_us.len() / 2] as f64 / 1000.0;
+        let p99 = tm.lat_us[(tm.lat_us.len() * 99) / 100] as f64 / 1000.0;
+        println!(
+            "| {track} | {} | {:5.1}% | {:5.1}% | {:5.1}% | {:.3} | {:5.1}% | {:.3} | {:.3} |",
+            tm.total,
+            100.0 * (tm.hit1 as f64) / n,
+            100.0 * (tm.hit3 as f64) / n,
+            100.0 * (tm.hit5 as f64) / n,
+            tm.mrr_sum / n,
+            100.0 * tm.char_acc_sum / n,
+            p50,
+            p99,
+        );
+    }
+
+    all_lats.sort_unstable();
+    let n_all = total_all.max(1) as f64;
+    let p50_all = all_lats[all_lats.len() / 2] as f64 / 1000.0;
+    let p99_all = all_lats[(all_lats.len() * 99) / 100] as f64 / 1000.0;
+    println!(
+        "| **OVERALL** | **{}** | **{:5.1}%** | **{:5.1}%** | **{:5.1}%** | **{:.3}** | **{:5.1}%** | **{:.3}** | **{:.3}** |\n",
+        total_all,
+        100.0 * (hit1_all as f64) / n_all,
+        100.0 * (hit3_all as f64) / n_all,
+        100.0 * (hit5_all as f64) / n_all,
+        mrr_all / n_all,
+        100.0 * cacc_all / n_all,
+        p50_all,
+        p99_all,
+    );
+
+    println!("Sample error analysis (top misses per track):");
+    for (track, tm) in &by_track {
+        if !tm.sample_misses.is_empty() {
+            println!("  [{track}]");
+            for (k, tgt, got) in &tm.sample_misses {
+                println!("    keys=`{k}` | target=`{tgt}` | got=`{got}`");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
     let mut sess = DmitSession::new(engine.clone());
 
@@ -69,7 +266,6 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
     let mut failures = Vec::new();
     let mut latencies_us: Vec<u64> = Vec::new();
 
-    // Helper: decode raw string and check top candidate contains expected substring or equals one of accepted forms
     let mut check_top = |category: &str, raw: &str, accepted: &[&str]| {
         sess.on_focus_change();
         let cands = sess.decode_now(raw);
@@ -84,7 +280,6 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
         }
     };
 
-    // Tier 1: Everyday Chinese sentences
     for (raw, acc) in [
         ("womenshishikankanzhegeshurufa", &["我们试试看看这个输入法", "我们试试看这个输入法"][..]),
         ("jintianxiawukankandaima", &["今天下午看看代码"][..]),
@@ -98,7 +293,6 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
         check_top("Everyday-CN", raw, acc);
     }
 
-    // Tier 2: Zero-Shift Mixed Chinese + Tech English
     for (raw, acc) in [
         ("wozaixierustheshader", &["我在写 Rust 和 shader", "我在写 rust 和 shader"][..]),
         ("zhegepryougebug", &["这个 PR 有个 bug", "这个 pr 有个 bug"][..]),
@@ -107,11 +301,11 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
         ("wozaikanwgpudeshader", &["我在看 wgpu 的 shader"][..]),
         ("xiufuzhegebug", &["修复这个 bug"][..]),
         ("hebingdaomainfenzhi", &["合并到 main 分支"][..]),
+        ("damoyixiaui", &["打磨一下 UI", "打磨一下 ui"][..]),
     ] {
         check_top("Mixed-CN-EN", raw, acc);
     }
 
-    // Tier 3: Pure English & CLI commands
     for (raw, acc) in [
         ("git status", &["git status"][..]),
         ("git diff --stat", &["git diff --stat"][..]),
@@ -128,7 +322,6 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
         check_top("CLI-EN", raw, acc);
     }
 
-    // Tier 4: Biomechanical Rollover / Transposition Typos (`粘连问题`)
     for (raw, acc) in [
         ("laing", &["良", "两", "亮", "量"][..]),
         ("lainghaode", &["良好的"][..]),
@@ -142,11 +335,11 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
         ("sehnme", &["什么"][..]),
         ("zehge", &["这个"][..]),
         ("gaungchang", &["广场"][..]),
+        ("keneengdoubshihenzhongyao", &["可能都不是很重要"][..]),
     ] {
         check_top("Rollover", raw, acc);
     }
 
-    // Tier 5: Smart Punctuation & Passthrough & Ctrl+; Flip ("后悔药")
     sess.on_focus_change();
     assert_eq!(sess.handle_key(KeyInput::Char('3')), KeyAction::PassThrough);
     assert_eq!(sess.handle_key(KeyInput::Char('.')), KeyAction::PassThrough);
@@ -158,7 +351,6 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
     assert_eq!(sess.handle_key(KeyInput::Char('/')), KeyAction::PassThrough);
     assert_eq!(sess.handle_key(KeyInput::Char('-')), KeyAction::PassThrough);
 
-    // Chinese commit followed by `.` -> `。`
     sess.on_focus_change();
     for ch in "woxianzai".chars() {
         sess.handle_key(KeyInput::Char(ch));
@@ -172,7 +364,6 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
         failures.push(format!("[Punct] '.' after Chinese -> {punct:?}"));
     }
 
-    // Ctrl+; bidirectional flip ("后悔药")
     sess.on_focus_change();
     for ch in "woxianzai".chars() {
         sess.handle_key(KeyInput::Char(ch));
@@ -197,7 +388,6 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
         _ => failures.push(format!("[Flip2] expected ReplaceLastCommit -> woxianzai, got {flip2:?}")),
     }
 
-    // Tier 6: Extreme 200-char unbroken stream + 10,000-op fuzz stress
     sess.on_focus_change();
     let long_stream = "wozaishiyongzhegewumoshishurufalaiyanzhengjiduanchangjingxiadexingnengbiaoxian".repeat(3);
     let t_long = Instant::now();
@@ -212,7 +402,6 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
         ));
     }
 
-    // 10,000 deterministic fuzz operations
     let mut seed: u64 = 0xD117_2026_1221;
     let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789.-_/: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let t_fuzz = Instant::now();
@@ -266,6 +455,7 @@ struct WorkbenchState {
     popup: Option<CandidatePopup>,
     document: String,
     status_line: String,
+    theme: UiTheme,
 }
 
 fn wide_null(s: &str) -> Vec<u16> {
@@ -276,9 +466,18 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
+#[inline]
+fn scale_px(base: i32, dpi: u32) -> i32 {
+    ((base * dpi as i32) + 48) / 96
+}
+
 fn run_gui(engine: Arc<DmitEngine>) {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let class_name = wide_null("DmitWorkbenchWindow");
-    let title = wide_null("DMIT Workbench — Don't Make Me Input Twice");
+    let title = wide_null("DMIT Workbench - Don't Make Me Input Twice");
+    let theme = UiTheme::detect_system();
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(PCWSTR::null()).unwrap().into();
         let wc = WNDCLASSEXW {
@@ -299,8 +498,8 @@ fn run_gui(engine: Arc<DmitEngine>) {
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            920,
-            560,
+            880,
+            520,
             None,
             None,
             Some(hinst),
@@ -308,12 +507,26 @@ fn run_gui(engine: Arc<DmitEngine>) {
         )
         .expect("create workbench window");
 
-        let dark: i32 = 1;
+        let dark: i32 = if theme == UiTheme::Dark { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&dark as *const _) as *const _,
             std::mem::size_of_val(&dark) as u32,
+        );
+        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const _) as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let backdrop: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_MAINWINDOW;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&backdrop as *const _) as *const _,
+            std::mem::size_of_val(&backdrop) as u32,
         );
 
         let state = Box::new(RefCell::new(WorkbenchState {
@@ -321,9 +534,10 @@ fn run_gui(engine: Arc<DmitEngine>) {
             popup: CandidatePopup::new(),
             document: String::new(),
             status_line: format!(
-                "零 Shift 混输试车台就绪 | 词条 {} | 试试敲: wozaixierustheshader / lainghaode / git status / 3.14 / Ctrl+; 后悔药",
+                "词条 {} | 试试盲打: damoyixiaui / keneengdoubshihenzhongyao / docume / git status / Ctrl+;",
                 engine.lexicon.num_entries()
             ),
+            theme,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
@@ -354,22 +568,41 @@ fn apply_action_to_workbench(hwnd: HWND, st: &mut WorkbenchState, action: KeyAct
             }
         }
         KeyAction::UpdateUi => {
-            let mut pt = POINT { x: 40, y: 150 };
+            let dpi = unsafe {
+                let d = GetDpiForWindow(hwnd);
+                if d >= 72 { d } else { 96 }
+            };
+            let line_count = st.document.matches('\n').count().min(10) as i32;
+            let last_line_chars = st
+                .document
+                .rsplit('\n')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .map(|c| if c.is_ascii() { 9 } else { 17 })
+                .sum::<i32>()
+                .min(640);
+            let mut pt = POINT {
+                x: scale_px(40 + last_line_chars, dpi),
+                y: scale_px(100 + line_count * 24, dpi),
+            };
             unsafe {
                 let _ = ClientToScreen(hwnd, &mut pt);
             }
             if let Some(p) = &st.popup {
+                let pre_disp = st.session.preedit_display();
                 p.update_and_show(
                     pt.x,
+                    pt.y - scale_px(24, dpi),
                     pt.y,
-                    st.session.preedit(),
+                    &pre_disp,
                     st.session.candidates(),
                     st.session.selected_idx(),
                     st.session.last_decode_us(),
                 );
             }
             st.status_line = format!(
-                "解码耗时 {:.2} ms | Enter 原样上屏 | Space/1-5 上屏 | Tab 切换候选 | Ctrl+; 原地翻转",
+                "{:.2} ms | Enter 原样上屏 | Space/1-5 上屏 | Tab 切换 | Ctrl+; 翻转 | Ctrl+L 清空 | Ctrl+T 切主题",
                 st.session.last_decode_us() as f32 / 1000.0
             );
         }
@@ -379,7 +612,7 @@ fn apply_action_to_workbench(hwnd: HWND, st: &mut WorkbenchState, action: KeyAct
                 p.hide();
             }
             st.status_line = format!(
-                "已上屏 `{txt}` ({:.2} ms) — 按 Ctrl+; 可原地反转中/英",
+                "已上屏 `{txt}` ({:.2} ms) - 按 Ctrl+; 可原地反转中/英",
                 st.session.last_decode_us() as f32 / 1000.0
             );
         }
@@ -397,7 +630,7 @@ fn apply_action_to_workbench(hwnd: HWND, st: &mut WorkbenchState, action: KeyAct
                 let keep = st.document.len() - expected_prev.len();
                 st.document.truncate(keep);
                 st.document.push_str(&replacement);
-                st.status_line = format!("后悔药生效: `{expected_prev}` → `{replacement}`");
+                st.status_line = format!("后悔药生效: `{expected_prev}` -> `{replacement}`");
             }
         }
     }
@@ -423,6 +656,34 @@ unsafe extern "system" fn wb_wnd_proc(
                     let mut st = cell.borrow_mut();
                     let act = st.session.handle_key(KeyInput::FlipLastCommit);
                     apply_action_to_workbench(hwnd, &mut st, act, None);
+                    return LRESULT(0);
+                }
+                if ctrl && vk == (b'L' as u16) {
+                    let mut st = cell.borrow_mut();
+                    st.document.clear();
+                    st.session.on_focus_change();
+                    if let Some(p) = &st.popup {
+                        p.hide();
+                    }
+                    st.status_line = "已清空试车台文本".to_string();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
+                if ctrl && vk == (b'T' as u16) {
+                    let mut st = cell.borrow_mut();
+                    st.theme = if st.theme == UiTheme::Dark {
+                        UiTheme::Light
+                    } else {
+                        UiTheme::Dark
+                    };
+                    let dark: i32 = if st.theme == UiTheme::Dark { 1 } else { 0 };
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        (&dark as *const _) as *const _,
+                        std::mem::size_of_val(&dark) as u32,
+                    );
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
                 }
                 let mapped = match vk {
@@ -459,56 +720,106 @@ unsafe extern "system" fn wb_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            if let Some(cell) = ptr.as_ref() {
+                let mut st = cell.borrow_mut();
+                st.theme = UiTheme::detect_system();
+                let dark: i32 = if st.theme == UiTheme::Dark { 1 } else { 0 };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&dark as *const _) as *const _,
+                    std::mem::size_of_val(&dark) as u32,
+                );
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let rc = ps.rcPaint;
             let w = (rc.right - rc.left).max(1);
             let h = (rc.bottom - rc.top).max(1);
+            let dpi = {
+                let d = GetDpiForWindow(hwnd);
+                if d >= 72 { d } else { 96 }
+            };
+
             let mem = CreateCompatibleDC(Some(hdc));
             let bmp = CreateCompatibleBitmap(hdc, w, h);
             let old_bmp = SelectObject(mem, bmp.into());
 
-            let bg = CreateSolidBrush(rgb(13, 17, 23));
-            let full = RECT { left: 0, top: 0, right: w, bottom: h };
-            FillRect(mem, &full, bg);
-            SetBkMode(mem, TRANSPARENT);
-
             if let Some(cell) = ptr.as_ref() {
                 let st = cell.borrow();
-                let face = wide_null("Microsoft YaHei UI");
-                let f_title = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()));
-                let f_body = CreateFontW(-19, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()));
-                let f_small = CreateFontW(-13, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()));
+                // Strictly achromatic (R==G==B) Gloss Light / Smoked-Quartz Dark tokens (zero blue cast)
+                let (bg_col, card_col, border_col, fg_col, muted_col) = match st.theme {
+                    UiTheme::Light => (
+                        rgb(248, 248, 248),
+                        rgb(255, 255, 255),
+                        rgb(228, 228, 228),
+                        rgb(24, 24, 24),
+                        rgb(104, 104, 104),
+                    ),
+                    UiTheme::Dark => (
+                        rgb(38, 38, 38),
+                        rgb(48, 48, 48),
+                        rgb(72, 72, 72),
+                        rgb(244, 244, 244),
+                        rgb(166, 166, 166),
+                    ),
+                };
 
+                let bg = CreateSolidBrush(bg_col);
+                let full = RECT { left: 0, top: 0, right: w, bottom: h };
+                FillRect(mem, &full, bg);
+                SetBkMode(mem, TRANSPARENT);
+
+                let face = wide_null("Segoe UI Variable Text");
+                let f_title = CreateFontW(-scale_px(18, dpi), 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()));
+                let f_body = CreateFontW(-scale_px(17, dpi), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()));
+                let f_small = CreateFontW(-scale_px(12, dpi), 0, 0, 0, FW_MEDIUM.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()));
+
+                let pad = scale_px(24, dpi);
                 let old_f = SelectObject(mem, f_title.into());
-                SetTextColor(mem, rgb(235, 242, 250));
-                let mut trc = RECT { left: 24, top: 18, right: w - 24, bottom: 52 };
-                let mut ttxt: Vec<u16> = "DMIT · Don't Make Me Input Twice".encode_utf16().collect();
+                SetTextColor(mem, fg_col);
+                let mut trc = RECT { left: pad, top: scale_px(18, dpi), right: w - pad, bottom: scale_px(48, dpi) };
+                let mut ttxt: Vec<u16> = "DMIT - Don't Make Me Input Twice".encode_utf16().collect();
                 let _ = DrawTextW(mem, &mut ttxt, &mut trc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-                // Editor box
-                let box_b = CreateSolidBrush(rgb(20, 26, 36));
-                let box_p = CreatePen(PS_SOLID, 1, rgb(45, 60, 82));
+                // Quiet neutral Glass-style surface card (zero blue cast)
+                let box_b = CreateSolidBrush(card_col);
+                let box_p = CreatePen(PS_SOLID, 1, border_col);
                 let old_b = SelectObject(mem, box_b.into());
                 let old_p = SelectObject(mem, box_p.into());
-                let _ = RoundRect(mem, 24, 62, w - 24, h - 54, 10, 10);
+                let r = scale_px(14, dpi);
+                let _ = RoundRect(mem, pad, scale_px(58, dpi), w - pad, h - scale_px(52, dpi), r, r);
 
                 SelectObject(mem, f_body.into());
-                SetTextColor(mem, rgb(232, 238, 246));
+                SetTextColor(mem, fg_col);
                 let display = if st.session.is_composing() {
-                    format!("{}[{}]|", st.document, st.session.preedit())
+                    format!("{}[{}]|", st.document, st.session.preedit_display())
                 } else {
                     format!("{}|", st.document)
                 };
                 let mut dtxt: Vec<u16> = display.encode_utf16().collect();
-                let mut drc = RECT { left: 38, top: 76, right: w - 38, bottom: h - 66 };
+                let mut drc = RECT {
+                    left: pad + scale_px(16, dpi),
+                    top: scale_px(74, dpi),
+                    right: w - pad - scale_px(16, dpi),
+                    bottom: h - scale_px(64, dpi),
+                };
                 let _ = DrawTextW(mem, &mut dtxt, &mut drc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 
                 SelectObject(mem, f_small.into());
-                SetTextColor(mem, rgb(128, 152, 180));
+                SetTextColor(mem, muted_col);
                 let mut stxt: Vec<u16> = st.status_line.encode_utf16().collect();
-                let mut src = RECT { left: 26, top: h - 38, right: w - 24, bottom: h - 10 };
+                let mut src = RECT {
+                    left: pad + scale_px(2, dpi),
+                    top: h - scale_px(36, dpi),
+                    right: w - pad,
+                    bottom: h - scale_px(10, dpi),
+                };
                 let _ = DrawTextW(mem, &mut stxt, &mut src, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
                 SelectObject(mem, old_p);
@@ -519,11 +830,11 @@ unsafe extern "system" fn wb_wnd_proc(
                 let _ = DeleteObject(f_title.into());
                 let _ = DeleteObject(f_body.into());
                 let _ = DeleteObject(f_small.into());
+                let _ = DeleteObject(bg.into());
             }
 
             let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
             SelectObject(mem, old_bmp);
-            let _ = DeleteObject(bg.into());
             let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(mem);
             let _ = EndPaint(hwnd, &ps);
@@ -551,10 +862,62 @@ fn main() {
         }
     };
 
-    if std::env::args().any(|a| a == "--verify-production") {
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--verify-production") {
         if let Err(err) = run_production_verification(engine) {
             eprintln!("[DMIT Verify] FAILED: {err}");
             std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--benchmark") {
+        let bench_path = args
+            .get(pos + 1)
+            .filter(|s| !s.starts_with("--"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("public_benchmark.tsv"));
+        if let Err(err) = run_public_benchmark(engine, &bench_path) {
+            eprintln!("[DMIT Benchmark] FAILED: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--render-ui-preview") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let _ = std::fs::create_dir_all(&out_dir);
+        let mut sess = DmitSession::new(engine.clone());
+        let samples = ["docume", "keneengdoubshihenzhongyao", "damoyixiaui", "wozaixierustheshader"];
+        let mut decoded = Vec::new();
+        for raw in samples {
+            sess.on_focus_change();
+            let cands = sess.decode_now(raw);
+            let pre_disp = cands
+                .first()
+                .filter(|c| !c.is_raw_ascii && !c.preedit_segmented.is_empty())
+                .map(|c| c.preedit_segmented.clone())
+                .unwrap_or_else(|| engine.decoder.segment_preedit(raw, &engine.lexicon));
+            decoded.push((pre_disp, cands, 0usize, sess.last_decode_us()));
+        }
+        let refs: Vec<(&str, &[dmit_core::Candidate], usize, u64)> = decoded
+            .iter()
+            .map(|(p, c, s, u)| (p.as_str(), c.as_slice(), *s, *u))
+            .collect();
+        for (fname, theme) in [
+            ("dmit_popup_light.bmp", UiTheme::Light),
+            ("dmit_popup_dark.bmp", UiTheme::Dark),
+        ] {
+            let p = out_dir.join(fname);
+            if let Err(err) = CandidatePopup::render_preview_bmp(&p, &refs, 144, theme) {
+                eprintln!("[DMIT Preview] FAILED ({fname}): {err}");
+                std::process::exit(1);
+            }
+            println!("[DMIT Preview] Rendered {}", p.display());
         }
         return;
     }

@@ -5,7 +5,8 @@ use crate::candidate_ui::CandidatePopup;
 use dmit_core::{DmitEngine, DmitSession, KeyAction, KeyInput};
 use std::cell::RefCell;
 use std::sync::Arc;
-use windows::Win32::Foundation::{FALSE, LPARAM, RECT, TRUE, WPARAM};
+use windows::Win32::Foundation::{FALSE, LPARAM, POINT, RECT, TRUE, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DOWN, VK_ESCAPE,
     VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_OEM_1, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN,
@@ -19,7 +20,7 @@ use windows::Win32::UI::TextServices::{
     INSERT_TEXT_AT_SELECTION_FLAGS, TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY,
     TF_MOD_CONTROL, TF_PRESERVEDKEY, TF_SELECTION,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetGUIThreadInfo, GUITHREADINFO};
 use windows_core::{implement, Interface, IUnknownImpl, Ref, Result, BOOL, GUID};
 
 pub const GUID_PRESERVED_FLIP: GUID = GUID::from_u128(0x7c9a3e21_84b0_4b62_9d55_1e4a6f22c801);
@@ -35,6 +36,7 @@ struct TipInner {
     composition: Option<ITfComposition>,
     session: DmitSession,
     popup: Option<CandidatePopup>,
+    last_caret_rect: Option<RECT>,
 }
 
 #[implement(
@@ -56,6 +58,7 @@ impl DmitTextService {
                 composition: None,
                 session: DmitSession::new(engine),
                 popup: None,
+                last_caret_rect: None,
             }),
         }
     }
@@ -159,12 +162,13 @@ impl DmitTextService_Impl {
             return Ok(());
         }
 
-        let (tid, comp_opt, preedit, candidates, selected, decode_us) = {
+        let (tid, comp_opt, preedit, preedit_display, candidates, selected, decode_us) = {
             let inner = self.inner.borrow();
             (
                 inner.client_id,
                 inner.composition.clone(),
                 inner.session.preedit().to_string(),
+                inner.session.preedit_display(),
                 inner.session.candidates().to_vec(),
                 inner.session.selected_idx(),
                 inner.session.last_decode_us(),
@@ -209,24 +213,85 @@ impl DmitTextService_Impl {
 
         let new_comp = res_comp.lock().ok().and_then(|g| g.clone());
         let mut rect = res_rect.lock().map(|g| *g).unwrap_or_default();
-        if rect.left == 0 && rect.top == 0 && rect.right == 0 && rect.bottom == 0 {
+        let has_valid_rect = |r: RECT| !(r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0);
+
+        // Fallback 1: last-known-good caret rect during active composition (prevents Electron TF_E_NOLAYOUT mouse teleport)
+        if !has_valid_rect(rect) {
+            if let Some(prev_r) = self.inner.borrow().last_caret_rect {
+                rect = prev_r;
+            }
+        }
+        // Fallback 2: Win32 GUITHREADINFO caret ONLY when rcCaret has positive height (rejects dummy 0x0 Electron carets)
+        if !has_valid_rect(rect) {
             unsafe {
-                let mut pt = windows::Win32::Foundation::POINT::default();
-                if GetCursorPos(&mut pt).is_ok() {
-                    rect.left = pt.x;
-                    rect.bottom = pt.y + 18;
+                let mut gti = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetGUIThreadInfo(0, &mut gti).is_ok()
+                    && !gti.hwndCaret.0.is_null()
+                    && gti.rcCaret.bottom > gti.rcCaret.top
+                {
+                    let mut tl = POINT {
+                        x: gti.rcCaret.left,
+                        y: gti.rcCaret.top,
+                    };
+                    let mut br = POINT {
+                        x: gti.rcCaret.right,
+                        y: gti.rcCaret.bottom,
+                    };
+                    let _ = ClientToScreen(gti.hwndCaret, &mut tl);
+                    let _ = ClientToScreen(gti.hwndCaret, &mut br);
+                    rect.left = tl.x;
+                    rect.top = tl.y;
+                    rect.right = br.x;
+                    rect.bottom = br.y;
                 }
             }
+        }
+        // Fallback 3: active TSF view screen bounds before resorting to mouse cursor
+        if !has_valid_rect(rect) {
+            unsafe {
+                if let Ok(view) = pic.GetActiveView() {
+                    if let Ok(view_rc) = view.GetScreenExt() {
+                        if view_rc.bottom > view_rc.top {
+                            rect.left = view_rc.left + 16;
+                            rect.top = view_rc.bottom - 36;
+                            rect.right = rect.left + 2;
+                            rect.bottom = view_rc.bottom - 12;
+                        }
+                    }
+                }
+            }
+        }
+        if !has_valid_rect(rect) {
+            unsafe {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    rect.left = pt.x;
+                    rect.top = pt.y;
+                    rect.bottom = pt.y + 22;
+                }
+            }
+        }
+        if rect.bottom <= rect.top {
+            rect.bottom = rect.top + 22;
         }
 
         let mut inner = self.inner.borrow_mut();
         inner.composition = new_comp;
+        if show_popup {
+            inner.last_caret_rect = Some(rect);
+        } else {
+            inner.last_caret_rect = None;
+        }
         if let Some(popup) = &inner.popup {
             if show_popup {
                 popup.update_and_show(
                     rect.left,
+                    rect.top,
                     rect.bottom,
-                    &preedit,
+                    &preedit_display,
                     &candidates,
                     selected,
                     decode_us,
@@ -287,6 +352,7 @@ impl ITfKeyEventSink_Impl for DmitTextService_Impl {
                     popup.hide();
                 }
                 inner.session.on_focus_change();
+                inner.last_caret_rect = None;
             }
         }));
         Ok(())
@@ -432,15 +498,8 @@ impl ITfEditSession_Impl for DmitEditSession_Impl {
                     if let Some(comp) = comp_guard.as_ref() {
                         if let Ok(range) = comp.GetRange() {
                             let _ = range.SetText(ec, 0, &utf16);
-                            let _ = range.Collapse(ec, windows::Win32::UI::TextServices::TF_ANCHOR_END);
-                            let sel = TF_SELECTION {
-                                range: std::mem::ManuallyDrop::new(Some(range.clone())),
-                                style: windows::Win32::UI::TextServices::TF_SELECTIONSTYLE {
-                                    ase: windows::Win32::UI::TextServices::TF_AE_END,
-                                    fInterimChar: FALSE,
-                                },
-                            };
-                            let _ = self.ctx.SetSelection(ec, &[sel]);
+                            // Query GetTextExt on the non-empty composition range BEFORE collapsing
+                            // so popup anchors stably at preedit start without 0-width host quirks.
                             if let Ok(view) = self.ctx.GetActiveView() {
                                 let mut rc = RECT::default();
                                 let mut clipped = FALSE;
@@ -448,6 +507,16 @@ impl ITfEditSession_Impl for DmitEditSession_Impl {
                                     *self.caret_rect.borrow_mut() = rc;
                                 }
                             }
+                            let _ = range.Collapse(ec, windows::Win32::UI::TextServices::TF_ANCHOR_END);
+                            let mut sel = TF_SELECTION {
+                                range: std::mem::ManuallyDrop::new(Some(range)),
+                                style: windows::Win32::UI::TextServices::TF_SELECTIONSTYLE {
+                                    ase: windows::Win32::UI::TextServices::TF_AE_END,
+                                    fInterimChar: FALSE,
+                                },
+                            };
+                            let _ = self.ctx.SetSelection(ec, &[sel.clone()]);
+                            std::mem::ManuallyDrop::drop(&mut sel.range);
                         }
                     }
                 }
@@ -457,14 +526,15 @@ impl ITfEditSession_Impl for DmitEditSession_Impl {
                         if let Ok(range) = comp.GetRange() {
                             let _ = range.SetText(ec, 0, &utf16);
                             let _ = range.Collapse(ec, windows::Win32::UI::TextServices::TF_ANCHOR_END);
-                            let sel = TF_SELECTION {
+                            let mut sel = TF_SELECTION {
                                 range: std::mem::ManuallyDrop::new(Some(range)),
                                 style: windows::Win32::UI::TextServices::TF_SELECTIONSTYLE {
                                     ase: windows::Win32::UI::TextServices::TF_AE_END,
                                     fInterimChar: FALSE,
                                 },
                             };
-                            let _ = self.ctx.SetSelection(ec, &[sel]);
+                            let _ = self.ctx.SetSelection(ec, &[sel.clone()]);
+                            std::mem::ManuallyDrop::drop(&mut sel.range);
                         }
                         let _ = comp.EndComposition(ec);
                     } else if let Ok(insert) = self.ctx.cast::<ITfInsertAtSelection>() {
@@ -474,14 +544,15 @@ impl ITfEditSession_Impl for DmitEditSession_Impl {
                             &utf16,
                         ) {
                             let _ = range.Collapse(ec, windows::Win32::UI::TextServices::TF_ANCHOR_END);
-                            let sel = TF_SELECTION {
+                            let mut sel = TF_SELECTION {
                                 range: std::mem::ManuallyDrop::new(Some(range)),
                                 style: windows::Win32::UI::TextServices::TF_SELECTIONSTYLE {
                                     ase: windows::Win32::UI::TextServices::TF_AE_END,
                                     fInterimChar: FALSE,
                                 },
                             };
-                            let _ = self.ctx.SetSelection(ec, &[sel]);
+                            let _ = self.ctx.SetSelection(ec, &[sel.clone()]);
+                            std::mem::ManuallyDrop::drop(&mut sel.range);
                         }
                     }
                 }
@@ -518,19 +589,21 @@ impl ITfEditSession_Impl for DmitEditSession_Impl {
                                             let repl16: Vec<u16> = replacement.encode_utf16().collect();
                                             let _ = cloned.SetText(ec, 0, &repl16);
                                             let _ = cloned.Collapse(ec, windows::Win32::UI::TextServices::TF_ANCHOR_END);
-                                            let sel = TF_SELECTION {
+                                            let mut sel = TF_SELECTION {
                                                 range: std::mem::ManuallyDrop::new(Some(cloned)),
                                                 style: windows::Win32::UI::TextServices::TF_SELECTIONSTYLE {
                                                     ase: windows::Win32::UI::TextServices::TF_AE_END,
                                                     fInterimChar: FALSE,
                                                 },
                                             };
-                                            let _ = self.ctx.SetSelection(ec, &[sel]);
+                                            let _ = self.ctx.SetSelection(ec, &[sel.clone()]);
+                                            std::mem::ManuallyDrop::drop(&mut sel.range);
                                         }
                                     }
                                 }
                             }
                         }
+                        std::mem::ManuallyDrop::drop(&mut sels[0].range);
                     }
                 }
             }

@@ -24,23 +24,24 @@ dependencies = [
 
 [[package]]
 name = "dmit-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "dmit-tsf"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "dmit-core",
  "windows",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]
 name = "dmit-workbench"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "dmit-core",
  "dmit-tsf",

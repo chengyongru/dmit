@@ -83,9 +83,21 @@ fn tier2_zero_shift_mixed_cn_and_tech_english() {
         ("jiazaiint8lianghuaquanzhong", &["加载 INT8 量化权重", "加载 int8 量化权重"][..]),
         ("chuangjiangithubcangku", &["创建 GitHub 仓库", "创建 github 仓库"][..]),
         ("wozaiyongweztermhekomorebi", &["我在用 WezTerm 和 komorebi", "我在用 wezterm 和 komorebi"][..]),
+        ("damoyixiaui", &["打磨一下 UI", "打磨一下 ui"][..]),
+        ("haishiyaodamoyixiaui", &["还是要打磨一下 UI", "还是要打磨一下 ui"][..]),
     ] {
         assert_top_one_of(&mut sess, raw, acc);
     }
+
+    // Verify homophone diversity: `damoyixiaui` ranks `打磨一下 UI` #1 and preserves >= 3 distinct Chinese options!
+    sess.on_focus_change();
+    let damo_cands = sess.decode_now("damoyixiaui");
+    assert_eq!(damo_cands[0].text, "打磨一下 UI");
+    assert!(
+        damo_cands.iter().filter(|c| !c.is_raw_ascii).count() >= 3,
+        "expected >= 3 distinct Chinese alternatives for damoyixiaui, got {:?}",
+        damo_cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -116,8 +128,36 @@ fn tier3_pure_english_cli_and_code_passthrough() {
         ("try again", &["try again"][..]),
         ("clang build", &["clang build"][..]),
         ("text align", &["text align"][..]),
+        ("good", &["good"][..]),
+        ("book", &["book"][..]),
+        ("look", &["look"][..]),
+        ("need", &["need"][..]),
+        ("tree", &["tree"][..]),
+        ("diff", &["diff"][..]),
+        ("ssh", &["ssh"][..]),
+        ("gcc", &["gcc"][..]),
+        ("see", &["see"][..]),
     ] {
         assert_top_one_of(&mut sess, raw, acc);
+    }
+
+    // English prefix completion (`docume` -> `1. docume`, `2. document`, `3. documents`, ...)
+    // and ZERO orphan-ASCII + Chinese chimeras like `d凑么`!
+    sess.on_focus_change();
+    let doc_cands = sess.decode_now("docume");
+    let doc_texts: Vec<&str> = doc_cands.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(doc_texts[0], "docume", "docume cands={doc_texts:?}");
+    assert!(
+        doc_texts.iter().any(|&t| t.eq_ignore_ascii_case("document")),
+        "expected `document` completion for `docume`, got {doc_texts:?}"
+    );
+    assert!(
+        doc_texts.iter().any(|&t| t.eq_ignore_ascii_case("documents")),
+        "expected `documents` completion for `docume`, got {doc_texts:?}"
+    );
+    for t in &doc_texts {
+        let has_cjk = t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        assert!(!has_cjk, "unexpected Chinese chimera `{t}` for `docume` in {doc_texts:?}");
     }
 }
 
@@ -140,6 +180,9 @@ fn tier4_biomechanical_rollover_typos() {
         ("lainggerendexaingfa", &["两个人的想法"][..]),
         ("dainnaochegnxu", &["电脑程序"][..]),
         ("zheshisehnmewenti", &["这是什么问题"][..]),
+        ("keneengdoubshihenzhongyao", &["可能都不是很重要"][..]),
+        ("keneeng", &["可能"][..]),
+        ("doubshi", &["都不是"][..]),
     ] {
         assert_top_one_of(&mut sess, raw, acc);
     }
@@ -202,6 +245,30 @@ fn tier5_smart_punctuation_passthrough_and_undo_flip() {
             replacement: "woxianzai".into(),
         }
     );
+
+    // Ctrl+; preserves & flips trailing punctuation (prevents double-Backspace trap!)
+    sess.on_focus_change();
+    for ch in "shi".chars() {
+        sess.handle_key(KeyInput::Char(ch));
+    }
+    assert_eq!(sess.handle_key(KeyInput::Char('.')), KeyAction::Commit("是。".into()));
+    assert_eq!(
+        sess.handle_key(KeyInput::FlipLastCommit),
+        KeyAction::ReplaceLastCommit {
+            delete_utf16_len: 2,
+            expected_prev: "是。".into(),
+            replacement: "shi.".into(),
+        }
+    );
+
+    // Short shader/code identifiers with digits (`vec3`, `mat4`, `h2`) never get hijacked by candidate selection
+    for ident in ["vec3", "mat4", "h2"] {
+        sess.on_focus_change();
+        for ch in ident.chars() {
+            sess.handle_key(KeyInput::Char(ch));
+        }
+        assert_eq!(sess.handle_key(KeyInput::Enter), KeyAction::Commit(ident.into()));
+    }
 }
 
 #[test]
@@ -266,4 +333,92 @@ fn tier6_extreme_stress_fuzz_and_sub_millisecond_latency() {
     let p99 = lats[(lats.len() * 99) / 100];
     assert!(p50 < 1000, "P50 latency too high: {p50} us");
     assert!(p99 < 4000, "P99 latency too high: {p99} us");
+}
+
+#[test]
+fn tier7_public_multidomain_recall_benchmark_gate() {
+    use std::collections::BTreeMap;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let data_dir = manifest_dir.parent().unwrap().parent().unwrap().join("data");
+    let bench_path = data_dir.join("public_benchmark.tsv");
+    let content = std::fs::read_to_string(&bench_path).expect("load data/public_benchmark.tsv");
+
+    let mut sess = DmitSession::new(load_real_engine());
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|&c| c != ' ')
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let edit_dist = |a: &str, b: &str| -> usize {
+        let va: Vec<char> = a.chars().collect();
+        let vb: Vec<char> = b.chars().collect();
+        let (m, n) = (va.len(), vb.len());
+        let mut prev: Vec<usize> = (0..=n).collect();
+        let mut curr = vec![0usize; n + 1];
+        for i in 1..=m {
+            curr[0] = i;
+            for j in 1..=n {
+                let cost = usize::from(!va[i - 1].eq_ignore_ascii_case(&vb[j - 1]));
+                curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        prev[n]
+    };
+
+    // (total, hit1, hit5)
+    let mut tracks: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+    let mut total_all = 0usize;
+    let mut char_acc_sum = 0.0f64;
+
+    for line in content.lines() {
+        let mut parts = line.split('\t');
+        let (Some(track), Some(raw_k), Some(target)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        sess.on_focus_change();
+        let cands = sess.decode_now(raw_k);
+        let tgt_n = norm(target);
+        let rank = cands.iter().take(5).position(|c| norm(&c.text) == tgt_n);
+        let top1_n = norm(cands.first().map(|c| c.text.as_str()).unwrap_or(""));
+
+        let is_prefix = track == "en_prefix";
+        let cacc = if is_prefix {
+            if rank.is_some() { 1.0 } else { 0.0 }
+        } else {
+            let denom = top1_n.chars().count().max(tgt_n.chars().count()).max(1);
+            (1.0 - (edit_dist(&top1_n, &tgt_n) as f64 / denom as f64)).max(0.0)
+        };
+
+        let entry = tracks.entry(track.to_string()).or_default();
+        entry.0 += 1;
+        if let Some(r) = rank {
+            if r == 0 || (is_prefix && r <= 1) {
+                entry.1 += 1;
+            }
+            entry.2 += 1;
+        }
+        total_all += 1;
+        char_acc_sum += cacc;
+    }
+
+    assert!(total_all >= 2000, "expected >= 2000 public benchmark items, got {total_all}");
+    let pct = |num: usize, den: usize| -> f64 { 100.0 * (num as f64) / (den.max(1) as f64) };
+
+    let cli = tracks["cli_exact"];
+    let daily = tracks["daily_dialogue"];
+    let prod = tracks["modern_product_news"];
+    let noise = tracks["keystroke_noise"];
+    let mixed = tracks["zero_shift_mixed"];
+    let overall_cacc = 100.0 * char_acc_sum / (total_all as f64);
+
+    assert!(pct(cli.1, cli.0) >= 98.0, "cli_exact R@1 dropped: {:.1}%", pct(cli.1, cli.0));
+    assert!(pct(daily.2, daily.0) >= 78.0, "daily_dialogue R@5 dropped: {:.1}%", pct(daily.2, daily.0));
+    assert!(pct(prod.2, prod.0) >= 78.0, "modern_product_news R@5 dropped: {:.1}%", pct(prod.2, prod.0));
+    assert!(pct(noise.2, noise.0) >= 76.0, "keystroke_noise R@5 dropped: {:.1}%", pct(noise.2, noise.0));
+    assert!(pct(mixed.2, mixed.0) >= 60.0, "zero_shift_mixed R@5 dropped: {:.1}%", pct(mixed.2, mixed.0));
+    assert!(overall_cacc >= 85.0, "overall CharAcc dropped: {:.1}%", overall_cacc);
 }

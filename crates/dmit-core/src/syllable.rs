@@ -1,6 +1,8 @@
 //! Canonical Mandarin full-pinyin syllable set (~415 syllables) +
-//! biomechanically weighted rollover transposition automaton (e.g., `laing -> liang`,
-//! `shaung -> shuang`, `zhagn -> zhang`, `dain -> dian`, `sehn -> shen`).
+//! biomechanical fast-typing fault-tolerance automaton:
+//! 1. Cross-hand rollover transpositions (`laing -> liang`, `shaung -> shuang`, `zhagn -> zhang`)
+//! 2. Accidental double-tap key bounce (`keneeng -> ke + neng`, `shuurufa -> shu + ru + fa`)
+//! 3. Multi-syllable consonant vowel-drop abbreviations (`doubshi -> dou + bu + shi`, `bshi -> bu + shi`)
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,13 +32,45 @@ pub const CANONICAL_SYLLABLES: &[&str] = &[
     "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
 ];
 
+/// High-frequency consonant-initial expansions for dropped vowels inside multi-syllable Chinese words
+/// (e.g. `doubshi` -> `dou + bu + shi` = "都不是", `bshi` -> `bu + shi` = "不是").
+/// Restricted by the decoder strictly to multi-syllable dictionary words so English prefixes stay clean.
+#[inline]
+fn consonant_abbreviations(b: u8) -> &'static [&'static str] {
+    match b {
+        b'b' => &["bu"],
+        b'p' => &["pu"],
+        b'm' => &["mei", "me"],
+        b'f' => &["fa", "fu"],
+        b'd' => &["dou", "de", "du"],
+        b't' => &["ta", "te"],
+        b'n' => &["ni", "na", "ne"],
+        b'l' => &["le", "la"],
+        b'g' => &["ge"],
+        b'k' => &["ke"],
+        b'h' => &["hai", "he"],
+        b'j' => &["jiu", "ji"],
+        b'q' => &["qi", "qu"],
+        b'x' => &["xi", "xu"],
+        b'z' => &["zai", "zi", "zen"],
+        b'c' => &["ci"],
+        b's' => &["shi", "si", "shen"],
+        b'r' => &["ru", "re"],
+        b'w' => &["wo", "wen"],
+        b'y' => &["yi", "you"],
+        _ => &[],
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SyllableMatch {
     pub canonical: &'static str,
     pub end_pos: usize,
-    /// Log-probability penalty (0.0 for exact canonical syllable; negative for rollover transposition).
+    /// Log-probability penalty (0.0 for exact canonical syllable; negative for typo tolerance).
     pub penalty: f32,
     pub is_transposed: bool,
+    /// True for single-consonant dropped-vowel expansion (valid only inside multi-syllable phrases).
+    pub is_abbrev: bool,
 }
 
 pub struct SyllableAutomaton {
@@ -95,14 +129,12 @@ impl SyllableAutomaton {
                 );
 
                 if !exact.contains(key.as_str()) {
-                    // Unambiguously non-canonical key (e.g., laing, shaung, xaing, zhagn, dain, sehn, zeh)
                     let penalty = if is_cross_hand_hot { -1.15 } else { -2.05 };
                     let list = variants.entry(key).or_default();
                     if !list.iter().any(|(c, _)| *c == syl) {
                         list.push((syl, penalty));
                     }
                 } else if is_cross_hand_hot && bytes.len() >= 4 {
-                    // Rare canonical-to-canonical high-frequency rollover (e.g., shuo <-> shou, lian <-> lain(non-canon))
                     let penalty = -2.85;
                     let list = variants.entry(key).or_default();
                     if !list.iter().any(|(c, _)| *c == syl) {
@@ -112,12 +144,10 @@ impl SyllableAutomaton {
             }
         }
 
-        // Common ue/ve aliases so typing "lue"/"nue" matches "lve"/"nve" cleanly at zero penalty
         for (alias, canon) in [("lue", "lve"), ("nue", "nve"), ("lu", "lv"), ("nu", "nv")] {
             variants.entry(alias.to_string()).or_default().push((canon, -0.15));
         }
 
-        // Keep variant lists deterministic and best-penalty first
         for list in variants.values_mut() {
             list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         }
@@ -133,14 +163,17 @@ impl SyllableAutomaton {
         self.exact.contains(s)
     }
 
-    /// Match all valid (exact + rollover-transposed) syllables starting at `start` in lowercase ASCII `input`.
+    /// Match all valid (exact + rollover + double-tap bounce + multi-syllable consonant abbrev)
+    /// syllables starting at `start` in lowercase ASCII `input`.
     pub fn matches_at(&self, input: &str, start: usize, out: &mut Vec<SyllableMatch>) {
         out.clear();
         let bytes = input.as_bytes();
-        if start >= bytes.len() {
+        let n = bytes.len();
+        if start >= n {
             return;
         }
-        let max_end = (start + self.max_len).min(bytes.len());
+
+        let max_end = (start + self.max_len).min(n);
         for end in (start + 1)..=max_end {
             if !bytes[end - 1].is_ascii_lowercase() {
                 break;
@@ -152,6 +185,7 @@ impl SyllableAutomaton {
                     end_pos: end,
                     penalty: 0.0,
                     is_transposed: false,
+                    is_abbrev: false,
                 });
             }
             if let Some(vars) = self.variants.get(slice) {
@@ -161,8 +195,89 @@ impl SyllableAutomaton {
                         end_pos: end,
                         penalty: pen,
                         is_transposed: pen < -0.5,
+                        is_abbrev: false,
                     });
                 }
+            }
+        }
+
+        // Single accidental double-tap collapse (e.g. `neeng -> neng` in `keneeng`, `shuu -> shu`)
+        let max_dup_end = (start + self.max_len + 1).min(n);
+        for end in (start + 3)..=max_dup_end {
+            if !bytes[end - 1].is_ascii_lowercase() {
+                break;
+            }
+            let seg = &bytes[start..end];
+            // Find first adjacent duplicate byte inside `seg`
+            let mut dup_idx = None;
+            let mut dup_count = 0usize;
+            for k in 0..(seg.len() - 1) {
+                if seg[k] == seg[k + 1] {
+                    if dup_idx.is_none() {
+                        dup_idx = Some(k);
+                    }
+                    dup_count += 1;
+                }
+            }
+            if dup_count == 1 {
+                if let Some(k) = dup_idx {
+                    let mut buf = [0u8; 8];
+                    let collapsed_len = seg.len() - 1;
+                    if collapsed_len >= 2 && collapsed_len <= buf.len() {
+                        // Guard standalone 3-letter English words (`see`, `foo`, `err`) from 2-char collapse
+                        if collapsed_len == 2 && start == 0 && end == n {
+                            continue;
+                        }
+                        // Never collapse a real zero-initial syllable boundary like `da+an` (`答案`)
+                        // or `fa+an` (`法案`) into `dan`/`fan`.
+                        if seg[k] == b'a'
+                            && k >= 1
+                            && k + 2 < seg.len()
+                            && seg[k + 2] == b'n'
+                            && self.exact.contains(&input[start..start + k + 1])
+                        {
+                            continue;
+                        }
+                        buf[..=k].copy_from_slice(&seg[..=k]);
+                        buf[k + 1..collapsed_len].copy_from_slice(&seg[k + 2..]);
+                        if let Ok(collapsed) = std::str::from_utf8(&buf[..collapsed_len]) {
+                            if let Some(&canon) = self.exact.get(collapsed) {
+                                let pen = if collapsed_len >= 3 { -2.65 } else { -3.15 };
+                                if !out
+                                    .iter()
+                                    .any(|m| m.canonical == canon && m.end_pos == end)
+                                {
+                                    out.push(SyllableMatch {
+                                        canonical: canon,
+                                        end_pos: end,
+                                        penalty: pen,
+                                        is_transposed: true,
+                                        is_abbrev: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single-consonant dropped-vowel expansion (only usable inside multi-syllable dictionary phrases,
+        // and only when immediately followed by another consonant, e.g. `b` before `s` in `doubshi`,
+        // never when followed by a vowel like `d` before `o` in `docume`).
+        if start + 1 < n
+            && bytes[start].is_ascii_lowercase()
+            && bytes[start + 1].is_ascii_lowercase()
+            && !matches!(bytes[start + 1], b'a' | b'e' | b'i' | b'o' | b'u' | b'v')
+        {
+            for &canon in consonant_abbreviations(bytes[start]) {
+                out.push(SyllableMatch {
+                    canonical: canon,
+                    end_pos: start + 1,
+                    penalty: -2.95,
+                    is_transposed: true,
+                    is_abbrev: true,
+                });
             }
         }
     }

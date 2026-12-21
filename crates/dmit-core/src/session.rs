@@ -22,7 +22,7 @@ pub enum KeyInput {
     Down,
     Left,
     Right,
-    /// `Ctrl + ;` — 1-key Undo / In-Place Re-decode ("后悔药")
+    /// `Ctrl + ;` - 1-key Undo / In-Place Re-decode ("后悔药")
     FlipLastCommit,
 }
 
@@ -135,6 +135,17 @@ impl DmitSession {
 
     pub fn preedit(&self) -> &str {
         &self.preedit
+    }
+
+    pub fn preedit_display(&self) -> String {
+        if let Some(top) = self.candidates.first() {
+            if !top.preedit_segmented.is_empty() && !top.is_raw_ascii {
+                return top.preedit_segmented.clone();
+            }
+        }
+        self.engine
+            .decoder
+            .segment_preedit(&self.preedit, &self.engine.lexicon)
     }
 
     pub fn candidates(&self) -> &[Candidate] {
@@ -328,11 +339,11 @@ impl DmitSession {
         }
 
         // Case 2: Composition buffer is NON-EMPTY
-        // Number keys 1..=5 select candidate directly — UNLESS buffer looks like a code/version identifier
-        // (e.g. `v0`, `utf8`, `i5`, `192.168`) where digits belong inline!
-        if ('1'..='6').contains(&ch) && !self.buffer_wants_inline_digits() {
+        // Number keys 1..=5 select visible candidate directly - UNLESS buffer looks like a code/version
+        // identifier (e.g. `vec3`, `mat4`, `h2`, `u1`, `v0`, `utf8`, `192.168`) where digits belong inline!
+        if ('1'..='5').contains(&ch) && !self.buffer_wants_inline_digits() {
             let idx = (ch as u8 - b'1') as usize;
-            if idx < self.candidates.len() {
+            if idx < self.candidates.len().min(5) {
                 self.selected_idx = idx;
                 return self.commit_selected(false);
             }
@@ -352,7 +363,7 @@ impl DmitSession {
         }
 
         // Dot `.`: keep inline inside filenames/versions/identifiers (`foo.rs`, `v0.1`, `a.b`);
-        // otherwise if top candidate is Chinese prose, commit Chinese + `。`!
+        // otherwise if top candidate is Chinese prose, commit Chinese + `。` AND record full commit for Ctrl+;!
         if ch == '.' {
             let top_is_ascii = self
                 .candidates
@@ -364,25 +375,26 @@ impl DmitSession {
                 self.refresh_candidates();
                 return KeyAction::UpdateUi;
             }
-            let committed = self.commit_text_only(false);
+            let out = self.commit_with_trailing_punct('.', "。");
             self.last_kind = LastCommittedKind::Chinese;
-            return KeyAction::Commit(format!("{committed}。"));
+            return KeyAction::Commit(out);
         }
 
-        // Other punctuation while composing: commit active candidate + context-matched punctuation!
+        // Other punctuation while composing: commit active candidate + context-matched punctuation
+        // while preserving full trailing punctuation inside `last_commit` so `Ctrl + ;` flips cleanly!
         if matches!(ch, ',' | ';' | '?' | '!' | '(' | ')' | '"' | '[' | ']') {
             let top_is_cn = self
                 .candidates
                 .get(self.selected_idx)
                 .map(|c| !c.is_raw_ascii && c.primary_kind == SegKind::Chinese)
                 .unwrap_or(false);
-            let committed = self.commit_text_only(false);
             let punct = if top_is_cn {
                 self.map_cn_punct(ch)
             } else {
                 ch.to_string()
             };
-            return KeyAction::Commit(format!("{committed}{punct}"));
+            let out = self.commit_with_trailing_punct(ch, &punct);
+            return KeyAction::Commit(out);
         }
 
         // Anything else: commit active candidate and append char
@@ -404,10 +416,36 @@ impl DmitSession {
         {
             return true;
         }
-        // Common short prefixes preceding digits: `v0`, `i5`, `utf8`, `int8`, `fp16`, `x64`, `h2`
+        // Common short code/shader/version prefixes preceding digits:
+        // `v0`, `i5`, `u1`, `h2`, `vec3`, `mat4`, `arg1`, `utf8`, `int8`, `fp16`, `x64`
         matches!(
             self.preedit.as_str(),
-            "v" | "i" | "x" | "p" | "f" | "utf" | "int" | "fp" | "bf" | "dx" | "sha" | "win" | "py" | "rtx" | "gpt"
+            "v" | "i"
+                | "x"
+                | "p"
+                | "f"
+                | "u"
+                | "s"
+                | "h"
+                | "vec"
+                | "mat"
+                | "ivec"
+                | "uvec"
+                | "tex"
+                | "arg"
+                | "var"
+                | "col"
+                | "row"
+                | "utf"
+                | "int"
+                | "fp"
+                | "bf"
+                | "dx"
+                | "sha"
+                | "win"
+                | "py"
+                | "rtx"
+                | "gpt"
         )
     }
 
@@ -479,6 +517,20 @@ impl DmitSession {
         KeyAction::Commit(text)
     }
 
+    fn commit_with_trailing_punct(&mut self, raw_punct: char, emitted_punct: &str) -> String {
+        let raw_keys_full = format!("{}{}", self.preedit, raw_punct);
+        let committed_base = self.commit_text_only(false);
+        let full_out = format!("{committed_base}{emitted_punct}");
+        if let Some(rec) = &mut self.last_commit {
+            rec.raw_keys = raw_keys_full;
+            rec.committed = full_out.clone();
+            if rec.was_raw_ascii {
+                rec.alt_decoded = format!("{}{}", rec.alt_decoded, emitted_punct);
+            }
+        }
+        full_out
+    }
+
     fn commit_text_only(&mut self, append_space_if_ascii: bool) -> String {
         let raw = self.preedit.clone();
         let chosen = self
@@ -493,6 +545,7 @@ impl DmitSession {
                 tokens: vec![],
                 consumed_bytes: raw.len(),
                 primary_kind: SegKind::English,
+                preedit_segmented: raw.clone(),
             });
 
         let alt_cn = self

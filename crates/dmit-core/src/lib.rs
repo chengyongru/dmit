@@ -1,4 +1,4 @@
-//! DMIT Core — *Don't Make Me Input Twice*
+//! DMIT Core - *Don't Make Me Input Twice*
 //! Zero-Shift co-axial bilingual Chinese/English/CLI lattice decoder,
 //! biomechanical rollover transposition engine (`laing -> liang`),
 //! and pure-Rust INT8 Self-Normalized GRU Micro-LM inference.
