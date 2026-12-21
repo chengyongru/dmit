@@ -1,0 +1,8 @@
+[package]
+name = "dmit-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
