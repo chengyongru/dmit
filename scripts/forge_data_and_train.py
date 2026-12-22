@@ -433,6 +433,11 @@ TECH_AND_CLI_WORDS = [
     ("readme", "README", 70000, True),
     ("license", "license", 55000, True),
     ("demo", "demo", 75000, True),
+    ("lint", "lint", 70000, True),
+    ("swarm", "swarm", 65000, True),
+    ("review", "review", 70000, True),
+    ("case", "case", 65000, False),
+    ("email", "email", 70000, False),
     ("mvp", "MVP", 65000, True),
     ("todo", "TODO", 65000, True),
     ("issue", "issue", 75000, True),
@@ -676,10 +681,10 @@ TECH_AND_CLI_WORDS = [
 TECH_CN_BOOST = [
     ("幂等", ["mi", "deng"], 35000),
     ("幂等的", ["mi", "deng", "de"], 25000),
-    ("内存泄漏", ["nei", "cun", "xie", "lou"], 45000),
-    ("死锁", ["si", "suo"], 45000),
+    ("内存泄漏", ["nei", "cun", "xie", "lou"], 65000),
+    ("死锁", ["si", "suo"], 75000),
     ("线程", ["xian", "cheng"], 55000),
-    ("多线程", ["duo", "xian", "cheng"], 45000),
+    ("多线程", ["duo", "xian", "cheng"], 75000),
     ("协程", ["xie", "cheng"], 50000),
     ("指针", ["zhi", "zhen"], 50000),
     ("空指针", ["kong", "zhi", "zhen"], 38000),
@@ -718,8 +723,8 @@ TECH_CN_BOOST = [
     ("延迟", ["yan", "chi"], 65000),
     ("延时", ["yan", "shi"], 50000),
     ("吞吐量", ["tun", "tu", "liang"], 45000),
-    ("打包", ["da", "bao"], 65000),
-    ("安装包", ["an", "zhuang", "bao"], 65000),
+    ("打包", ["da", "bao"], 95000),
+    ("安装包", ["an", "zhuang", "bao"], 95000),
     ("注册表", ["zhu", "ce", "biao"], 50000),
     ("快捷键", ["kuai", "jie", "jian"], 65000),
     ("候选框", ["hou", "xuan", "kuang"], 55000),
@@ -756,7 +761,7 @@ TECH_CN_BOOST = [
     ("看看", ["kan", "kan"], 90000),
     ("代码", ["dai", "ma"], 95000),
     ("今天下午", ["jin", "tian", "xia", "wu"], 70000),
-    ("我现在", ["wo", "xian", "zai"], 85000),
+    ("我现在", ["wo", "xian", "zai"], 140000),
     ("函数", ["han", "shu"], 80000),
     ("修复", ["xiu", "fu"], 75000),
     ("帮我", ["bang", "wo"], 90000),
@@ -797,6 +802,18 @@ TECH_CN_BOOST = [
     ("一下", ["yi", "xia"], 280000),
     ("极端场景", ["ji", "duan", "chang", "jing"], 45000),
     ("日常", ["ri", "chang"], 75000),
+    ("没事", ["mei", "shi"], 180000),
+    ("其实", ["qi", "shi"], 150000),
+    ("现在", ["xian", "zai"], 180000),
+    ("这里", ["zhe", "li"], 120000),
+    ("刚才", ["gang", "cai"], 95000),
+    ("不过", ["bu", "guo"], 110000),
+    ("算了", ["suan", "le"], 85000),
+    ("行吧", ["xing", "ba"], 75000),
+    ("好的", ["hao", "de"], 130000),
+    ("没问题", ["mei", "wen", "ti"], 105000),
+    ("不好用", ["bu", "hao", "yong"], 75000),
+    ("好用", ["hao", "yong"], 90000),
 ]
 
 
@@ -890,19 +907,26 @@ def load_clean_public_corpus(path: Path):
     return lines
 
 
-CLAUSE_PART_RE = re.compile(r"[\u4e00-\u9fff]+|[A-Za-z][A-Za-z0-9]{1,15}")
+DISCOURSE_PUNCT_LIST = ["，", "。", "？", "！", "、", "：", "；"]
+DISCOURSE_PUNCT_SET = set(DISCOURSE_PUNCT_LIST)
+CLAUSE_PART_RE = re.compile(r"[\u4e00-\u9fff]+|[，。！？、：；]|[0-9]+|[A-Za-z][A-Za-z0-9]{1,15}")
 
 
 def segment_clause_to_words(clause: str, valid_cn_words: set, en_lower_to_surf: dict):
     tokens = []
     for part in CLAUSE_PART_RE.findall(clause):
-        if "\u4e00" <= part[0] <= "\u9fff":
+        c0 = part[0]
+        if "\u4e00" <= c0 <= "\u9fff":
             for w in jieba.cut(part, cut_all=False):
                 if w in valid_cn_words:
                     tokens.append(w)
                 else:
                     for ch in w:
                         tokens.append(ch)
+        elif c0 in DISCOURSE_PUNCT_SET:
+            tokens.append(part)
+        elif c0.isdigit():
+            tokens.append("<NUM>")
         else:
             kl = part.lower()
             tokens.append(en_lower_to_surf.get(kl, part))
@@ -910,12 +934,17 @@ def segment_clause_to_words(clause: str, valid_cn_words: set, en_lower_to_surf: 
 
 
 def encode_clause_char_hybrid(clause: str, char_to_tok: dict, en_lower_to_tok: dict):
-    """Encode a mixed CN+EN clause into V2 0%-UNK char+en hybrid token IDs."""
+    """Encode a punctuated mixed CN+EN+Digit utterance into V2 0%-UNK char+punct+en token IDs."""
     ids = []
     for part in CLAUSE_PART_RE.findall(clause):
-        if "\u4e00" <= part[0] <= "\u9fff":
+        c0 = part[0]
+        if "\u4e00" <= c0 <= "\u9fff":
             for ch in part:
                 ids.append(char_to_tok.get(ch, TOK_UNK_CN))
+        elif c0 in DISCOURSE_PUNCT_SET:
+            ids.append(char_to_tok.get(part, TOK_UNK_CN))
+        elif c0.isdigit():
+            ids.append(TOK_NUM)
         else:
             ids.append(en_lower_to_tok.get(part.lower(), TOK_UNK_EN))
     return ids
@@ -1202,10 +1231,12 @@ def main():
     t_seg = time.time()
     for idx, cl in enumerate(public_clauses):
         toks = segment_clause_to_words(cl, valid_cn_all, en_lower_to_surf)
-        if len(toks) >= 2:
+        if len(toks) >= 1:
             public_word_seqs.append(toks)
-            corpus_word_counts.update(toks)
             for t in toks:
+                if t in DISCOURSE_PUNCT_SET or t == "<NUM>":
+                    continue
+                corpus_word_counts[t] += 1
                 if t.isascii():
                     en_emp_counts[t.lower()] += 1
         if (idx + 1) % 400000 == 0:
@@ -1254,17 +1285,19 @@ def main():
         emp_cnt = corpus_word_counts.get(word, 0) * reading_share
         p_emp = (emp_cnt + 0.15 * reading_share) / total_emp
         p_base = (base_wt + 1.0) / total_base
-        # 80% real segmented corpus probability + 20% rime-ice prior -> true natural word frequencies!
-        p_blend = 0.80 * p_emp + 0.20 * p_base
+        # Single chars blend 65% empirical + 35% rime-ice prior so admin nouns (`县`) don't crush `现`/`先`;
+        # multi-char words blend 80% empirical + 20% rime-ice prior for natural conversational frequencies.
+        emp_w = 0.65 if len(word) == 1 else 0.80
+        p_blend = emp_w * p_emp + (1.0 - emp_w) * p_base
         calibrated_cn_map[(key, word)] = (sc, p_blend)
         if p_blend > word_best_weight.get(word, 0.0):
             word_best_weight[word] = p_blend
     cn_map = calibrated_cn_map
 
-    # Gentle floor boost for essential modern/tech terms not frequent in general corpora
+    # Gentle floor boost for essential modern/tech/conversational terms not frequent in formal corpora
     for word, syls, weight in TECH_CN_BOOST:
         key = "".join(syls)
-        floor_p = (float(weight) / max(1.0, total_base)) * 0.65
+        floor_p = float(weight) * 1.2e-9
         prev = cn_map.get((key, word))
         new_p = max(floor_p, prev[1] if prev else 0.0)
         cn_map[(key, word)] = (len(syls), new_p)
@@ -1287,8 +1320,15 @@ def main():
     )
 
     # 4. Assign V2 Lexicon Word Token IDs (up to 65,535 -> 4x larger than V1!)
-    word_to_lex_tok = {}
+    word_to_lex_tok = {"<NUM>": TOK_NUM}
     next_id = 4
+
+    # Reserve 7 first-class discourse punctuation tokens (`，。？！、：；`) for coherent cross-clause Kneser-Ney Bigrams!
+    punct_tok_set = set()
+    for p_ch in DISCOURSE_PUNCT_LIST:
+        word_to_lex_tok[p_ch] = next_id
+        punct_tok_set.add(next_id)
+        next_id += 1
 
     # Reserve ~3,500 IDs for curated Tech/CLI + top English words
     en_sorted = sorted(en_entries.items(), key=lambda kv: (-int(kv[1][2]), -kv[1][1], kv[0]))
@@ -1332,6 +1372,9 @@ def main():
             tid = word_to_lex_tok.get(w, TOK_UNK_EN if w.isascii() else TOK_UNK_CN)
             if prev != TOK_UNK_CN and prev != TOK_UNK_EN and tid != TOK_UNK_CN and tid != TOK_UNK_EN:
                 bi_counts[(prev, tid)] += 1
+                # Also teach cold-start `TOK_BOS -> subclause_head` from every post-punctuation clause!
+                if prev in punct_tok_set and tid not in punct_tok_set:
+                    bi_counts[(TOK_BOS, tid)] += 1
             prev = tid
 
     # Compute exact Kneser-Ney statistics
@@ -1370,6 +1413,13 @@ def main():
         if tok_id not in tok_p_uni or p_en_eff > tok_p_uni[tok_id]:
             tok_p_uni[tok_id] = p_en_eff
         lex_entries.append((key.encode("ascii"), surf.encode("utf-8"), flags, 0, int(round(lp * 256.0)), tok_id))
+
+    # Export 7 punctuation metadata entries (`flags = 0`, keys `~p1..~p7`) so `Lexicon::from_bytes_v2`
+    # discovers their Kneser-Ney `token_id` automatically without ever colliding with a-z pinyin/English!
+    for p_idx, p_ch in enumerate(DISCOURSE_PUNCT_LIST, start=1):
+        p_tid = word_to_lex_tok[p_ch]
+        tok_p_uni[p_tid] = 0.02
+        lex_entries.append((f"~p{p_idx}".encode("ascii"), p_ch.encode("utf-8"), 0, 0, -1024, p_tid))
 
     # Backoff weights bow[prev_tok] = ln(lambda(prev_tok))
     bow_q8 = [0] * num_word_tokens
@@ -1412,10 +1462,14 @@ def main():
     en_lower_to_tok = {}
     mlm_next = 4
 
-    # First: ALL 8,105 standard Simplified Chinese characters (0.0% UNK on Chinese!)
+    # First: ALL 8,105 standard Simplified Chinese characters + 7 discourse punctuation chars
     for ch in sorted(std_8105):
         if mlm_next < MLM_VOCAB_SIZE:
             char_to_tok[ch] = mlm_next
+            mlm_next += 1
+    for p_ch in DISCOURSE_PUNCT_LIST:
+        if p_ch not in char_to_tok and mlm_next < MLM_VOCAB_SIZE:
+            char_to_tok[p_ch] = mlm_next
             mlm_next += 1
 
     # Second: Fill remaining ~4,179 slots with curated Tech/CLI + top English words (lowercase keys)
@@ -1431,26 +1485,38 @@ def main():
         f"({len(char_to_tok):,} CJK chars + {len(en_lower_to_tok):,} EN words)"
     )
 
-    # 7. Encode ALL strictly decontaminated real public clauses (+ 3x real mixed CN+EN) into char+en token sequences
+    # 7. Encode ALL strictly decontaminated punctuated multi-clause utterances + standalone sub-clauses
     #    ZERO hardcoded test sentences!
     t_enc = time.time()
-    rng = random.Random(20261221)
+    rng = random.Random(20261222)
     mlm_seqs = []
     mixed_upsampled = 0
+    sub_added = 0
+    punct_split_re = re.compile(r"[，。！？、：；]+")
     for cl in public_clauses:
         ids = encode_clause_char_hybrid(cl, char_to_tok, en_lower_to_tok)
-        if 3 <= len(ids) <= 32:
+        if 2 <= len(ids) <= 44:
             mlm_seqs.append(ids)
             if any(ch.isascii() and ch.isalpha() for ch in cl):
                 mlm_seqs.append(ids)
                 mlm_seqs.append(ids)
                 mixed_upsampled += 1
-    print(f"[mlm-data] upsampled {mixed_upsampled:,} real mixed CN+EN clauses 3x for bilingual fluency")
+            elif any(ch.isascii() and ch.isdigit() for ch in cl):
+                mlm_seqs.append(ids)
+            if any(ch in DISCOURSE_PUNCT_SET for ch in cl) and rng.random() < 0.35:
+                for sub in punct_split_re.split(cl):
+                    sub = sub.strip()
+                    if 2 <= len(sub) <= 20:
+                        s_ids = encode_clause_char_hybrid(sub, char_to_tok, en_lower_to_tok)
+                        if 2 <= len(s_ids) <= 24:
+                            mlm_seqs.append(s_ids)
+                            sub_added += 1
+    print(f"[mlm-data] upsampled {mixed_upsampled:,} mixed CN+EN+Num utterances 2x; added {sub_added:,} standalone sub-clauses")
 
     rng.shuffle(mlm_seqs)
     n_seqs = len(mlm_seqs)
-    max_seq = 24
-    print(f"[mlm-data] encoded {n_seqs:,} char+en sequences in {time.time() - t_enc:.1f}s")
+    max_seq = 40
+    print(f"[mlm-data] encoded {n_seqs:,} char+punct+en sequences in {time.time() - t_enc:.1f}s")
 
     x_arr = np.full((n_seqs, max_seq), TOK_BOS, dtype=np.int32)
     y_arr = np.full((n_seqs, max_seq), -100, dtype=np.int32)
@@ -1575,6 +1641,9 @@ def main():
             ("我爱你", "我AI你"),
             ("AI技术", "爱技术"),
             ("这个函数是幂等的", "这个函数是迷瞪的"),
+            ("以后作为独立资产上传，没事", "以后作为独立资产上传，美食"),
+            ("其实这个输入法还是不够好用，我现在", "其实这个输入法还是不够好用，我先在"),
+            ("周末去成都吃当地特色美食", "周末去成都吃当地特色没事"),
         ]
         for good, bad in pairs:
             sg, sb = score_sentence(good), score_sentence(bad)

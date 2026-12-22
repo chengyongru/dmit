@@ -6,12 +6,47 @@
 use crate::lexicon::{TOK_BOS, TOK_NUM, TOK_UNK_CN, TOK_UNK_EN};
 use bytemuck::{cast_slice, Pod, Zeroable};
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_DIM: usize = 256;
 const MAX_LAYERS: usize = 2;
 const CJK_BASE: u32 = 0x4E00;
 const CJK_END: u32 = 0x9FFF;
 const CJK_SPAN: usize = (CJK_END - CJK_BASE + 1) as usize;
+const L0_CACHE_SLOTS: usize = 512;
+
+static NEXT_MODEL_UID: AtomicU64 = AtomicU64::new(1);
+
+struct L0CacheEntry {
+    model_uid: u64,
+    tok_id: u16,
+    ih: [f32; MAX_DIM * 3],
+}
+
+struct L0IhCache {
+    entries: Box<[L0CacheEntry]>,
+}
+
+impl L0IhCache {
+    fn new() -> Self {
+        let mut v = Vec::with_capacity(L0_CACHE_SLOTS);
+        for _ in 0..L0_CACHE_SLOTS {
+            v.push(L0CacheEntry {
+                model_uid: 0,
+                tok_id: u16::MAX,
+                ih: [0.0f32; MAX_DIM * 3],
+            });
+        }
+        Self {
+            entries: v.into_boxed_slice(),
+        }
+    }
+}
+
+thread_local! {
+    static TLS_L0_CACHE: RefCell<L0IhCache> = RefCell::new(L0IhCache::new());
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -73,6 +108,7 @@ pub struct MicroLm {
     out_b_off: usize,
     bos_state: GruState,
     use_avx2: bool,
+    model_uid: u64,
 }
 
 impl MicroLm {
@@ -310,6 +346,7 @@ impl MicroLm {
             out_b_off,
             bos_state: zero_state,
             use_avx2,
+            model_uid: NEXT_MODEL_UID.fetch_add(1, Ordering::Relaxed),
         };
         lm.bos_state = lm.step(&zero_state, TOK_BOS);
         Ok(lm)
@@ -393,26 +430,63 @@ impl MicroLm {
         }
     }
 
-    /// Encode arbitrary mixed Chinese+English text directly into V2 char+en token IDs.
+    /// Encode arbitrary mixed Chinese+Punctuation+English+Digit text directly into V2 char+en token IDs.
     pub fn encode_mixed_text(&self, text: &str, out: &mut Vec<u16>) {
         out.clear();
         let bytes = text.as_bytes();
         let mut i = 0usize;
+        let mut last_was_cjk = false;
         while i < bytes.len() {
             let b = bytes[i];
             if b.is_ascii() {
-                if b.is_ascii_alphanumeric() {
+                if b.is_ascii_digit() {
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_digit()
+                            || (bytes[i] == b'.'
+                                && i + 1 < bytes.len()
+                                && bytes[i + 1].is_ascii_digit()))
+                    {
+                        i += 1;
+                    }
+                    out.push(TOK_NUM);
+                    last_was_cjk = false;
+                } else if b.is_ascii_alphabetic() {
                     let start = i;
                     while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
                         i += 1;
                     }
                     out.push(self.encode_en_word(&text[start..i]));
+                    last_was_cjk = false;
                 } else {
+                    if last_was_cjk {
+                        let mapped = match b {
+                            b',' => Some('，'),
+                            b';' => Some('；'),
+                            b':' => Some('：'),
+                            b'?' => Some('？'),
+                            b'!' => Some('！'),
+                            _ => None,
+                        };
+                        if let Some(p_ch) = mapped {
+                            let pt = self.encode_char(p_ch);
+                            if pt != TOK_UNK_CN {
+                                out.push(pt);
+                            }
+                        }
+                    }
+                    last_was_cjk = false;
                     i += 1;
                 }
             } else if let Some(ch) = text[i..].chars().next() {
                 if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
                     out.push(self.encode_char(ch));
+                    last_was_cjk = true;
+                } else {
+                    let pt = self.encode_char(ch);
+                    if pt != TOK_UNK_CN {
+                        out.push(pt);
+                    }
+                    last_was_cjk = false;
                 }
                 i += ch.len_utf8();
             } else {
@@ -465,6 +539,181 @@ impl MicroLm {
         }
     }
 
+    #[inline]
+    fn matvec_q_bias_batch(
+        &self,
+        m: &QMatRef,
+        bias: &[f32],
+        xs: &[&[f32]],
+        outs: &mut [&mut [f32]],
+    ) {
+        let b = xs.len();
+        if b == 0 {
+            return;
+        }
+        if b == 1 {
+            self.matvec_q_bias(m, bias, xs[0], outs[0]);
+            return;
+        }
+        let scales = self.f32_slice(m.scales_off, m.rows);
+        let qdata = self.qmat_all_i8(m);
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx2 && (m.cols % 16 == 0) && (m.rows % 2 == 0) {
+            if b == 4 {
+                let x_arr = [xs[0], xs[1], xs[2], xs[3]];
+                // SAFETY: `self.use_avx2` verified AVX2+FMA; dimensions checked above.
+                unsafe {
+                    matvec_q_bias_avx2_batch4(qdata, scales, bias, x_arr, m.rows, m.cols, outs);
+                }
+                return;
+            }
+            if b == 2 || b == 3 {
+                let x_arr = [xs[0], xs[1], xs[b - 1], xs[b - 1]];
+                let mut dummy = [0.0f32; MAX_DIM * 3];
+                let mut o_ptrs: [*mut f32; 4] = [
+                    outs[0].as_mut_ptr(),
+                    outs[1].as_mut_ptr(),
+                    if b == 3 { outs[2].as_mut_ptr() } else { dummy.as_mut_ptr() },
+                    dummy.as_mut_ptr(),
+                ];
+                // SAFETY: `self.use_avx2` verified AVX2+FMA; each pointer has >= `m.rows` elements (`<= MAX_DIM * 3`).
+                unsafe {
+                    matvec_q_bias_avx2_batch4_ptrs(
+                        qdata,
+                        scales,
+                        bias,
+                        x_arr,
+                        m.rows,
+                        m.cols,
+                        &mut o_ptrs,
+                    );
+                }
+                return;
+            }
+        }
+        for k in 0..b {
+            self.matvec_q_bias(m, bias, xs[k], outs[k]);
+        }
+    }
+
+    /// Exact thread-local cache for Layer-0 `w_ih * emb[tid] + b_ih` (eliminates 25% of GRU bandwidth, bit-identical).
+    #[inline]
+    fn fill_l0_ih(&self, tid: usize, out_ih: &mut [f32]) {
+        let d = self.dim;
+        let d3 = 3 * d;
+        let lw0 = &self.layers[0];
+        let b_ih0 = self.f32_slice(lw0.b_ih_off, d3);
+        let uid = self.model_uid;
+        let slot_idx = tid & (L0_CACHE_SLOTS - 1);
+        let tok_u16 = tid as u16;
+
+        TLS_L0_CACHE.with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                let entry = &mut cache.entries[slot_idx];
+                if entry.model_uid == uid && entry.tok_id == tok_u16 {
+                    out_ih[..d3].copy_from_slice(&entry.ih[..d3]);
+                    return;
+                }
+                let emb_q = self.qmat_row_i8(&self.emb, tid);
+                let emb_s = self.f32_slice(self.emb.scales_off, self.emb.rows)[tid];
+                let mut x = [0.0f32; MAX_DIM];
+                for i in 0..d {
+                    x[i] = (emb_q[i] as f32) * emb_s;
+                }
+                self.matvec_q_bias(&lw0.w_ih, b_ih0, &x[..d], &mut entry.ih[..d3]);
+                entry.model_uid = uid;
+                entry.tok_id = tok_u16;
+                out_ih[..d3].copy_from_slice(&entry.ih[..d3]);
+            } else {
+                let emb_q = self.qmat_row_i8(&self.emb, tid);
+                let emb_s = self.f32_slice(self.emb.scales_off, self.emb.rows)[tid];
+                let mut x = [0.0f32; MAX_DIM];
+                for i in 0..d {
+                    x[i] = (emb_q[i] as f32) * emb_s;
+                }
+                self.matvec_q_bias(&lw0.w_ih, b_ih0, &x[..d], &mut out_ih[..d3]);
+            }
+        });
+    }
+
+    /// Advance up to 4 GRU states simultaneously in a single pass over weight matrices (up to 4x less L2/L3 bandwidth).
+    fn step_batch_up_to_4(&self, prevs: &[GruState], tokens: &[u16], out: &mut [GruState]) {
+        let b = prevs.len();
+        debug_assert!(b >= 1 && b <= 4 && tokens.len() == b && out.len() == b);
+        if b == 1 {
+            out[0] = self.step(&prevs[0], tokens[0]);
+            return;
+        }
+        let d = self.dim;
+        let d3 = 3 * d;
+
+        for k in 0..b {
+            out[k].dim = d;
+            out[k].num_layers = self.num_layers;
+        }
+
+        let mut ih = [[0.0f32; MAX_DIM * 3]; 4];
+        let mut hh = [[0.0f32; MAX_DIM * 3]; 4];
+
+        for l in 0..self.num_layers {
+            let lw = &self.layers[l];
+            let b_hh = self.f32_slice(lw.b_hh_off, d3);
+
+            {
+                if l == 0 {
+                    for k in 0..b {
+                        let tid = (tokens[k] as usize).min(self.vocab_size - 1);
+                        self.fill_l0_ih(tid, &mut ih[k][..d3]);
+                    }
+                } else {
+                    let b_ih = self.f32_slice(lw.b_ih_off, d3);
+                    let mut inp_refs: [&[f32]; 4] = [&[]; 4];
+                    for k in 0..b {
+                        inp_refs[k] = &out[k].h[l - 1][..d];
+                    }
+                    let (ih0, rest) = ih.split_at_mut(1);
+                    let (ih1, rest) = rest.split_at_mut(1);
+                    let (ih2, ih3) = rest.split_at_mut(1);
+                    let mut ih_slices: [&mut [f32]; 4] = [
+                        &mut ih0[0][..d3],
+                        &mut ih1[0][..d3],
+                        &mut ih2[0][..d3],
+                        &mut ih3[0][..d3],
+                    ];
+                    self.matvec_q_bias_batch(&lw.w_ih, b_ih, &inp_refs[..b], &mut ih_slices[..b]);
+                }
+
+                let mut hprev_refs: [&[f32]; 4] = [&[]; 4];
+                for k in 0..b {
+                    hprev_refs[k] = &prevs[k].h[l][..d];
+                }
+                let (hh0, rest) = hh.split_at_mut(1);
+                let (hh1, rest) = rest.split_at_mut(1);
+                let (hh2, hh3) = rest.split_at_mut(1);
+                let mut hh_slices: [&mut [f32]; 4] = [
+                    &mut hh0[0][..d3],
+                    &mut hh1[0][..d3],
+                    &mut hh2[0][..d3],
+                    &mut hh3[0][..d3],
+                ];
+                self.matvec_q_bias_batch(&lw.w_hh, b_hh, &hprev_refs[..b], &mut hh_slices[..b]);
+            }
+
+            for k in 0..b {
+                let h_prev = &prevs[k].h[l];
+                let h_out = &mut out[k].h[l];
+                let ih_k = &ih[k];
+                let hh_k = &hh[k];
+                for i in 0..d {
+                    let r = sigmoid(ih_k[i] + hh_k[i]);
+                    let z = sigmoid(ih_k[d + i] + hh_k[d + i]);
+                    let n = (ih_k[2 * d + i] + r * hh_k[2 * d + i]).tanh();
+                    h_out[i] = (1.0 - z) * n + z * h_prev[i];
+                }
+            }
+        }
+    }
+
     /// Score `ln P(target_token | state)` in O(D) via Self-Normalized output row.
     #[inline]
     pub fn score_token(&self, state: &GruState, target_tok: u16) -> f32 {
@@ -483,14 +732,6 @@ impl MicroLm {
         let d3 = 3 * d;
         let tid = (token_id as usize).min(self.vocab_size - 1);
 
-        // Dequantize token embedding row into stack buffer
-        let emb_q = self.qmat_row_i8(&self.emb, tid);
-        let emb_s = self.f32_slice(self.emb.scales_off, self.emb.rows)[tid];
-        let mut x = [0.0f32; MAX_DIM];
-        for i in 0..d {
-            x[i] = (emb_q[i] as f32) * emb_s;
-        }
-
         let mut next_state = GruState {
             h: [[0.0f32; MAX_DIM]; MAX_LAYERS],
             dim: d,
@@ -502,16 +743,15 @@ impl MicroLm {
 
         for l in 0..self.num_layers {
             let lw = &self.layers[l];
-            let inp = if l == 0 {
-                &x[..d]
-            } else {
-                &next_state.h[l - 1][..d]
-            };
             let h_prev = &prev.h[l][..d];
-            let b_ih = self.f32_slice(lw.b_ih_off, d3);
             let b_hh = self.f32_slice(lw.b_hh_off, d3);
 
-            self.matvec_q_bias(&lw.w_ih, b_ih, inp, &mut ih[..d3]);
+            if l == 0 {
+                self.fill_l0_ih(tid, &mut ih[..d3]);
+            } else {
+                let b_ih = self.f32_slice(lw.b_ih_off, d3);
+                self.matvec_q_bias(&lw.w_ih, b_ih, &next_state.h[l - 1][..d], &mut ih[..d3]);
+            }
             self.matvec_q_bias(&lw.w_hh, b_hh, h_prev, &mut hh[..d3]);
 
             let h_out = &mut next_state.h[l];
@@ -554,8 +794,9 @@ impl MicroLm {
 
 // Helper for Prefix-Trie scoring that safely handles one sequence being a strict prefix of another:
 impl MicroLm {
-    /// Exact Prefix-Trie batch scorer that cleanly handles arbitrary prefix overlap including
-    /// when a shorter candidate is a strict prefix of a longer candidate.
+    /// Exact BFS level-batched Prefix-Trie scorer: reads GRU weight matrices ONCE per 4 internal
+    /// trie nodes at the same depth (3-4x lower L2/L3 bandwidth, bit-identical scores) and never
+    /// steps leaf tokens.
     pub fn score_sequences_trie(
         &self,
         base_state: &GruState,
@@ -568,81 +809,114 @@ impl MicroLm {
             return;
         }
 
-        struct TrieNode {
-            parent: u32,
+        const NONE: u32 = u32::MAX;
+        struct NodeMeta {
             tok: u16,
-            state: Option<GruState>,
-            cum_score: f32,
             first_child: u32,
             next_sibling: u32,
+            cum_score: f32,
         }
 
-        const NONE: u32 = u32::MAX;
-        let mut nodes: Vec<TrieNode> = Vec::with_capacity(seqs.len() * 5 + 8);
-        nodes.push(TrieNode {
-            parent: 0,
+        let mut nodes: Vec<NodeMeta> = Vec::with_capacity(seqs.len() * 5 + 8);
+        nodes.push(NodeMeta {
             tok: TOK_BOS,
-            state: Some(*base_state),
-            cum_score: 0.0,
             first_child: NONE,
             next_sibling: NONE,
+            cum_score: 0.0,
         });
 
+        let mut seq_end_node: Vec<u32> = vec![0; seqs.len()];
         for (seq_idx, seq) in seqs.iter().enumerate() {
-            if seq.is_empty() {
-                continue;
-            }
             let mut cur = 0usize;
-            let last = seq.len() - 1;
-            for (pos, &tok) in seq.iter().enumerate() {
+            for &tok in seq {
                 let mut existing = None;
                 let mut ch = nodes[cur].first_child;
                 while ch != NONE {
-                    let ch_u = ch as usize;
-                    if nodes[ch_u].tok == tok {
-                        existing = Some(ch_u);
+                    let cu = ch as usize;
+                    if nodes[cu].tok == tok {
+                        existing = Some(cu);
                         break;
                     }
-                    ch = nodes[ch_u].next_sibling;
+                    ch = nodes[cu].next_sibling;
                 }
-
-                if let Some(child_id) = existing {
-                    if pos < last && nodes[child_id].state.is_none() {
-                        let p_st = nodes[cur].state.expect("parent state present");
-                        let stepped = self.step(&p_st, tok);
-                        nodes[child_id].state = Some(stepped);
-                    }
-                    cur = child_id;
+                if let Some(cid) = existing {
+                    cur = cid;
                 } else {
-                    if nodes[cur].state.is_none() {
-                        let gp = nodes[cur].parent as usize;
-                        let c_tok = nodes[cur].tok;
-                        let gp_st = nodes[gp].state.expect("grandparent state present");
-                        nodes[cur].state = Some(self.step(&gp_st, c_tok));
-                    }
-                    let parent_state = nodes[cur].state.expect("parent state present");
-                    let tok_score = self.score_token(&parent_state, tok);
-                    let cum = nodes[cur].cum_score + tok_score;
-                    let child_state = if pos < last {
-                        Some(self.step(&parent_state, tok))
-                    } else {
-                        None
-                    };
                     let new_id = nodes.len() as u32;
                     let prev_first = nodes[cur].first_child;
-                    nodes.push(TrieNode {
-                        parent: cur as u32,
+                    nodes.push(NodeMeta {
                         tok,
-                        state: child_state,
-                        cum_score: cum,
                         first_child: NONE,
                         next_sibling: prev_first,
+                        cum_score: 0.0,
                     });
                     nodes[cur].first_child = new_id;
                     cur = new_id as usize;
                 }
             }
-            out_scores[seq_idx] = nodes[cur].cum_score;
+            seq_end_node[seq_idx] = cur as u32;
+        }
+
+        // BFS level-by-level: only keep `GruState` alive for the current frontier and next frontier!
+        let mut cur_ids: Vec<u32> = Vec::with_capacity(16);
+        let mut cur_states: Vec<GruState> = Vec::with_capacity(16);
+        cur_ids.push(0);
+        cur_states.push(*base_state);
+
+        let mut pending_prevs: Vec<GruState> = Vec::with_capacity(32);
+        let mut pending_toks: Vec<u16> = Vec::with_capacity(32);
+        let mut next_ids: Vec<u32> = Vec::with_capacity(32);
+        let mut next_states: Vec<GruState> = Vec::with_capacity(32);
+
+        while !cur_ids.is_empty() {
+            pending_prevs.clear();
+            pending_toks.clear();
+            next_ids.clear();
+
+            for (fi, &pid) in cur_ids.iter().enumerate() {
+                let p_state = &cur_states[fi];
+                let p_cum = nodes[pid as usize].cum_score;
+                let mut ch = nodes[pid as usize].first_child;
+                while ch != NONE {
+                    let cu = ch as usize;
+                    let tok = nodes[cu].tok;
+                    nodes[cu].cum_score = p_cum + self.score_token(p_state, tok);
+                    if nodes[cu].first_child != NONE {
+                        pending_prevs.push(*p_state);
+                        pending_toks.push(tok);
+                        next_ids.push(ch);
+                    }
+                    ch = nodes[cu].next_sibling;
+                }
+            }
+
+            next_states.clear();
+            let total_next = next_ids.len();
+            if total_next > 0 {
+                let zero_st = GruState {
+                    h: [[0.0f32; MAX_DIM]; MAX_LAYERS],
+                    dim: self.dim,
+                    num_layers: self.num_layers,
+                };
+                next_states.resize(total_next, zero_st);
+                let mut i = 0usize;
+                while i < total_next {
+                    let end = (i + 4).min(total_next);
+                    self.step_batch_up_to_4(
+                        &pending_prevs[i..end],
+                        &pending_toks[i..end],
+                        &mut next_states[i..end],
+                    );
+                    i = end;
+                }
+            }
+
+            std::mem::swap(&mut cur_ids, &mut next_ids);
+            std::mem::swap(&mut cur_states, &mut next_states);
+        }
+
+        for (seq_idx, &nid) in seq_end_node.iter().enumerate() {
+            out_scores[seq_idx] = nodes[nid as usize].cum_score;
         }
     }
 }
@@ -783,6 +1057,119 @@ unsafe fn matvec_q_bias_avx2_4row(
     }
 }
 
+/// 2-row x 4-vector AVX2+FMA INT8 batched matvec: reads every weight row ONCE across 4 input states
+/// (4x lower L2/L3 cache bandwidth per GRU step while keeping <= 11 YMM registers live).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matvec_q_bias_avx2_batch4(
+    qdata: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    xs: [&[f32]; 4],
+    rows: usize,
+    cols: usize,
+    outs: &mut [&mut [f32]],
+) {
+    let mut ptrs = [
+        outs[0].as_mut_ptr(),
+        outs[1].as_mut_ptr(),
+        outs[2].as_mut_ptr(),
+        outs[3].as_mut_ptr(),
+    ];
+    matvec_q_bias_avx2_batch4_ptrs(qdata, scales, bias, xs, rows, cols, &mut ptrs);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matvec_q_bias_avx2_batch4_ptrs(
+    qdata: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    xs: [&[f32]; 4],
+    rows: usize,
+    cols: usize,
+    out_ptrs: &mut [*mut f32; 4],
+) {
+    use std::arch::x86_64::*;
+
+    let q_base = qdata.as_ptr();
+    let x0 = xs[0].as_ptr();
+    let x1 = xs[1].as_ptr();
+    let x2 = xs[2].as_ptr();
+    let x3 = xs[3].as_ptr();
+
+    let mut r = 0usize;
+    while r + 2 <= rows {
+        let r0 = q_base.add(r * cols);
+        let r1 = q_base.add((r + 1) * cols);
+
+        let mut a00 = _mm256_setzero_ps();
+        let mut a01 = _mm256_setzero_ps();
+        let mut a02 = _mm256_setzero_ps();
+        let mut a03 = _mm256_setzero_ps();
+
+        let mut a10 = _mm256_setzero_ps();
+        let mut a11 = _mm256_setzero_ps();
+        let mut a12 = _mm256_setzero_ps();
+        let mut a13 = _mm256_setzero_ps();
+
+        let mut i = 0usize;
+        while i + 16 <= cols {
+            let q00 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r0.add(i) as *const __m128i)));
+            let q01 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r0.add(i + 8) as *const __m128i)));
+            let q10 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r1.add(i) as *const __m128i)));
+            let q11 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(r1.add(i + 8) as *const __m128i)));
+
+            let vx0a = _mm256_loadu_ps(x0.add(i));
+            let vx0b = _mm256_loadu_ps(x0.add(i + 8));
+            a00 = _mm256_fmadd_ps(q00, vx0a, a00);
+            a00 = _mm256_fmadd_ps(q01, vx0b, a00);
+            a10 = _mm256_fmadd_ps(q10, vx0a, a10);
+            a10 = _mm256_fmadd_ps(q11, vx0b, a10);
+
+            let vx1a = _mm256_loadu_ps(x1.add(i));
+            let vx1b = _mm256_loadu_ps(x1.add(i + 8));
+            a01 = _mm256_fmadd_ps(q00, vx1a, a01);
+            a01 = _mm256_fmadd_ps(q01, vx1b, a01);
+            a11 = _mm256_fmadd_ps(q10, vx1a, a11);
+            a11 = _mm256_fmadd_ps(q11, vx1b, a11);
+
+            let vx2a = _mm256_loadu_ps(x2.add(i));
+            let vx2b = _mm256_loadu_ps(x2.add(i + 8));
+            a02 = _mm256_fmadd_ps(q00, vx2a, a02);
+            a02 = _mm256_fmadd_ps(q01, vx2b, a02);
+            a12 = _mm256_fmadd_ps(q10, vx2a, a12);
+            a12 = _mm256_fmadd_ps(q11, vx2b, a12);
+
+            let vx3a = _mm256_loadu_ps(x3.add(i));
+            let vx3b = _mm256_loadu_ps(x3.add(i + 8));
+            a03 = _mm256_fmadd_ps(q00, vx3a, a03);
+            a03 = _mm256_fmadd_ps(q01, vx3b, a03);
+            a13 = _mm256_fmadd_ps(q10, vx3a, a13);
+            a13 = _mm256_fmadd_ps(q11, vx3b, a13);
+
+            i += 16;
+        }
+
+        let s0 = scales[r];
+        let b0 = bias[r];
+        let s1 = scales[r + 1];
+        let b1 = bias[r + 1];
+
+        *out_ptrs[0].add(r) = hsum256_ps(a00) * s0 + b0;
+        *out_ptrs[1].add(r) = hsum256_ps(a01) * s0 + b0;
+        *out_ptrs[2].add(r) = hsum256_ps(a02) * s0 + b0;
+        *out_ptrs[3].add(r) = hsum256_ps(a03) * s0 + b0;
+
+        *out_ptrs[0].add(r + 1) = hsum256_ps(a10) * s1 + b1;
+        *out_ptrs[1].add(r + 1) = hsum256_ps(a11) * s1 + b1;
+        *out_ptrs[2].add(r + 1) = hsum256_ps(a12) * s1 + b1;
+        *out_ptrs[3].add(r + 1) = hsum256_ps(a13) * s1 + b1;
+
+        r += 2;
+    }
+}
+
 #[inline]
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x.clamp(-16.0, 16.0)).exp())
@@ -845,6 +1232,52 @@ mod tests {
                     "row={r}: avx2={} vs scalar={ref_v}",
                     out[r]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_batch4_matvec_matches_scalar_reference() {
+        let rows = 14usize;
+        let cols = 192usize;
+        let mut qdata = vec![0i8; rows * cols];
+        let mut scales = vec![0.0f32; rows];
+        let mut bias = vec![0.0f32; rows];
+        let mut xs = vec![vec![0.0f32; cols]; 4];
+        for r in 0..rows {
+            scales[r] = 0.008 * (r as f32 + 1.0);
+            bias[r] = -0.25 + 0.05 * (r as f32);
+            for c in 0..cols {
+                qdata[r * cols + c] = (((r * 29 + c * 19) as i32 % 251) - 125) as i8;
+            }
+        }
+        for k in 0..4 {
+            for c in 0..cols {
+                xs[k][c] = (((c + k * 7) as f32) * 0.13).sin() * (1.1 + 0.2 * (k as f32));
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            let mut o0 = vec![0.0f32; rows];
+            let mut o1 = vec![0.0f32; rows];
+            let mut o2 = vec![0.0f32; rows];
+            let mut o3 = vec![0.0f32; rows];
+            let mut outs: [&mut [f32]; 4] = [&mut o0, &mut o1, &mut o2, &mut o3];
+            let x_refs: [&[f32]; 4] = [&xs[0], &xs[1], &xs[2], &xs[3]];
+            unsafe {
+                matvec_q_bias_avx2_batch4(&qdata, &scales, &bias, x_refs, rows, cols, &mut outs);
+            }
+            for k in 0..4 {
+                for r in 0..rows {
+                    let ref_v =
+                        dot_qrow_scalar(&qdata[r * cols..(r + 1) * cols], scales[r], &xs[k])
+                            + bias[r];
+                    assert!(
+                        (outs[k][r] - ref_v).abs() < 1e-4,
+                        "batch={k} row={r}: avx2_batch4={} vs scalar={ref_v}",
+                        outs[k][r]
+                    );
+                }
             }
         }
     }

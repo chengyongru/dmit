@@ -96,6 +96,8 @@ pub struct Lexicon {
     /// Dominant unigram log-prob per `word_id` (`V2`), used to extract polyphone
     /// pronunciation penalty `ln P(pinyin | word) = entry.log_prob - tok_max_lp[tok]`.
     tok_max_lp: Vec<f32>,
+    /// First-class discourse punctuation (`，。？！、：；`) -> V2 word-LM `token_id`.
+    punct_toks: Vec<(char, u16)>,
     /// Compact sorted initial-letter (简拼) index built automatically from multi-char Chinese entries:
     /// packed `(abbr_key_u64, entry_idx_u32)` with up to 8 top-frequency words per initial string.
     abbr_index: OnceLock<Vec<(u64, u32)>>,
@@ -167,6 +169,7 @@ impl Lexicon {
             bucket1,
             en_bucket1: [(0, 0); 256],
             tok_max_lp: Vec::new(),
+            punct_toks: Vec::new(),
             abbr_index: OnceLock::new(),
         })
     }
@@ -242,6 +245,7 @@ impl Lexicon {
         }
 
         let mut tok_max_lp = vec![f32::NEG_INFINITY; num_word_tokens];
+        let mut punct_toks: Vec<(char, u16)> = Vec::with_capacity(8);
         {
             let entries: &[LexEntryRaw] =
                 bytemuck::cast_slice(&bytes[entries_off..entries_off + entries_bytes]);
@@ -252,6 +256,17 @@ impl Lexicon {
                         let lp = (e.log_prob_q8 as f32) / 256.0;
                         if lp > tok_max_lp[tid] {
                             tok_max_lp[tid] = lp;
+                        }
+                    }
+                } else if e.flags == 0 && e.word_len > 0 && e.token_id >= 4 {
+                    let ws = e.word_off as usize;
+                    let we = (ws + e.word_len as usize).min(words_len);
+                    if let Ok(w) = std::str::from_utf8(&bytes[words_off + ws..words_off + we]) {
+                        let mut chs = w.chars();
+                        if let (Some(ch), None) = (chs.next(), chs.next()) {
+                            if !punct_toks.iter().any(|&(c, _)| c == ch) {
+                                punct_toks.push((ch, e.token_id));
+                            }
                         }
                     }
                 }
@@ -277,6 +292,7 @@ impl Lexicon {
             bucket1,
             en_bucket1,
             tok_max_lp,
+            punct_toks,
             abbr_index: OnceLock::new(),
         })
     }
@@ -318,6 +334,74 @@ impl Lexicon {
 
     pub fn num_bigrams(&self) -> usize {
         self.num_bigrams
+    }
+
+    /// Look up V2 Kneser-Ney word-LM token ID for a Chinese discourse punctuation mark (`，。！？、：；`).
+    #[inline]
+    pub fn lookup_punct_tok(&self, ch: char) -> Option<u16> {
+        self.punct_toks.iter().find(|&&(c, _)| c == ch).map(|&(_, tid)| tid)
+    }
+
+    /// Look up Chinese multi-syllable dictionary words whose full pinyin starts with `prefix_key`,
+    /// have exact `syllable_count == expected_syls`, and complete the trailing partial syllable
+    /// `tail_prefix` into a single canonical Mandarin syllable (e.g. `woxianz` -> `woxianzai` = "我现在",
+    /// `xianz` -> `xianzai` = "现在", `woxianza` -> `woxianzai` = "我现在", `wom` -> `women` = "我们").
+    pub fn lookup_chinese_tail_completion<'a>(
+        &'a self,
+        prefix_key: &str,
+        expected_syls: u8,
+        tail_prefix: &str,
+        syllables: &crate::syllable::SyllableAutomaton,
+        max_results: usize,
+        out: &mut Vec<LexItem<'a>>,
+    ) {
+        out.clear();
+        let target = prefix_key.as_bytes();
+        let entries = self.entries_slice();
+        if entries.is_empty()
+            || target.is_empty()
+            || tail_prefix.is_empty()
+            || target.len() < tail_prefix.len()
+        {
+            return;
+        }
+        let tail_offset = target.len() - tail_prefix.len();
+        let (mut idx, b_hi) = self.lower_bound_in_bucket(entries, target);
+        let mut scanned = 0usize;
+
+        while idx < b_hi && scanned < 128 {
+            let e = &entries[idx];
+            let kb = self.key_bytes(e);
+            if !kb.starts_with(target) {
+                break;
+            }
+            if (e.flags & FLAG_CHINESE) != 0
+                && e.syllable_count == expected_syls
+                && kb.len() > target.len()
+                && kb.len() <= target.len() + 5
+            {
+                if let Some(item) = self.decode_entry(e) {
+                    if item.key.len() > tail_offset
+                        && syllables.is_canonical(&item.key[tail_offset..])
+                    {
+                        if let Some(prev) = out.iter_mut().find(|p| p.word == item.word) {
+                            if item.log_prob > prev.log_prob {
+                                *prev = item;
+                            }
+                        } else {
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+            idx += 1;
+            scanned += 1;
+        }
+
+        out.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+        if out.len() > max_results {
+            out.truncate(max_results);
+        }
     }
 
     #[inline]

@@ -62,6 +62,38 @@ fn consonant_abbreviations(b: u8) -> &'static [&'static str] {
     }
 }
 
+/// Ultra-high-frequency single Chinese characters for a trailing incomplete 1-2 char consonant onset
+/// at the active right edge of a Chinese clause (e.g. `jintianxiawuw` -> `今天下午我`).
+#[inline]
+pub fn trailing_onset_common_chars(onset: &str) -> &'static [(&'static str, &'static str)] {
+    match onset {
+        "w" => &[("wo", "我"), ("wei", "为")],
+        "z" => &[("zai", "在"), ("zhe", "这")],
+        "d" => &[("de", "的"), ("dou", "都")],
+        "l" => &[("le", "了"), ("lai", "来")],
+        "s" => &[("shi", "是"), ("shuo", "说")],
+        "sh" => &[("shi", "是"), ("shang", "上")],
+        "zh" => &[("zhe", "这"), ("zhi", "只")],
+        "ch" => &[("chu", "出"), ("chi", "吃")],
+        "b" => &[("bu", "不"), ("ba", "吧")],
+        "m" => &[("ma", "吗"), ("mei", "没")],
+        "n" => &[("ni", "你"), ("ne", "呢")],
+        "y" => &[("you", "有"), ("yi", "一")],
+        "j" => &[("jiu", "就"), ("ji", "几")],
+        "h" => &[("he", "和"), ("hai", "还")],
+        "g" => &[("ge", "个"), ("gei", "给")],
+        "t" => &[("ta", "他"), ("tai", "太")],
+        "k" => &[("kan", "看"), ("ke", "可")],
+        "q" => &[("qu", "去"), ("qi", "起")],
+        "x" => &[("xiang", "想"), ("xian", "先")],
+        "r" => &[("rang", "让"), ("ren", "人")],
+        "f" => &[("fa", "发"), ("fang", "放")],
+        "c" => &[("cai", "才"), ("cong", "从")],
+        "p" => &[("pao", "跑"), ("pa", "怕")],
+        _ => &[],
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SyllableMatch {
     pub canonical: &'static str,
@@ -73,12 +105,16 @@ pub struct SyllableMatch {
     pub is_double_tap: bool,
     /// True for single-consonant dropped-vowel expansion (valid only inside multi-syllable phrases).
     pub is_abbrev: bool,
+    /// True for Mandarin flat/retroflex or front/back nasal fuzzy pinyin (`s<->sh`, `z<->zh`, `in<->ing`, ...).
+    pub is_fuzzy: bool,
 }
 
 pub struct SyllableAutomaton {
     exact: HashSet<&'static str>,
     /// Maps non-canonical (or biomechanically common swapped) lowercase keys -> Vec<(canonical, penalty)>
     variants: HashMap<String, Vec<(&'static str, f32)>>,
+    /// Mandarin fuzzy pinyin variants (`z<->zh`, `c<->ch`, `s<->sh`, `-in<->-ing`, `-en<->-eng`, `-an<->-ang`)
+    fuzzy_variants: HashMap<&'static str, Vec<(&'static str, f32)>>,
     max_len: usize,
 }
 
@@ -154,9 +190,40 @@ impl SyllableAutomaton {
             list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         }
 
+        // Mandarin fuzzy pinyin pairs (`z<->zh`, `c<->ch`, `s<->sh`, `-in<->-ing`, `-en<->-eng`, `-an<->-ang`)
+        let mut fuzzy_variants: HashMap<&'static str, Vec<(&'static str, f32)>> =
+            HashMap::with_capacity(256);
+        let mut add_fuzzy = |src: &'static str, dst: &'static str, pen: f32| {
+            if src != dst {
+                let list = fuzzy_variants.entry(src).or_default();
+                if !list.iter().any(|(c, _)| *c == dst) {
+                    list.push((dst, pen));
+                }
+            }
+        };
+        for &syl in CANONICAL_SYLLABLES {
+            // Retroflex <-> flat (`zh<->z`, `ch<->c`, `sh<->s`)
+            if syl.starts_with("zh") || syl.starts_with("ch") || syl.starts_with("sh") {
+                let flat = format!("{}{}", &syl[..1], &syl[2..]);
+                if let Some(&dst) = exact.get(flat.as_str()) {
+                    add_fuzzy(syl, dst, -2.85);
+                    add_fuzzy(dst, syl, -2.85);
+                }
+            }
+            // Back nasal <-> front nasal (`-ing<->-in`, `-eng<->-en`, `-ang<->-an`)
+            if syl.ends_with("ing") || syl.ends_with("eng") || syl.ends_with("ang") {
+                let front = &syl[..syl.len() - 1];
+                if let Some(&dst) = exact.get(front) {
+                    add_fuzzy(syl, dst, -2.85);
+                    add_fuzzy(dst, syl, -2.85);
+                }
+            }
+        }
+
         Self {
             exact,
             variants,
+            fuzzy_variants,
             max_len: max_len.max(6),
         }
     }
@@ -189,6 +256,7 @@ impl SyllableAutomaton {
                     is_transposed: false,
                     is_double_tap: false,
                     is_abbrev: false,
+                    is_fuzzy: false,
                 });
             }
             if let Some(vars) = self.variants.get(slice) {
@@ -200,6 +268,7 @@ impl SyllableAutomaton {
                         is_transposed: pen < -0.5,
                         is_double_tap: false,
                         is_abbrev: false,
+                        is_fuzzy: false,
                     });
                 }
             }
@@ -259,6 +328,7 @@ impl SyllableAutomaton {
                                         is_transposed: true,
                                         is_double_tap: true,
                                         is_abbrev: false,
+                                        is_fuzzy: false,
                                     });
                                 }
                             }
@@ -294,6 +364,7 @@ impl SyllableAutomaton {
                     is_transposed: true,
                     is_double_tap: false,
                     is_abbrev: true,
+                    is_fuzzy: false,
                 });
             }
         }
@@ -302,6 +373,15 @@ impl SyllableAutomaton {
     /// Quick helper to check if a single non-canonical token has a biomechanical rollover fix.
     pub fn rollover_fixes(&self, s: &str) -> &[(&'static str, f32)] {
         self.variants.get(s).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// Mandarin flat/retroflex & front/back nasal fuzzy fixes for a canonical syllable
+    /// (queried selectively for short multi-syllable dictionary words to keep latency sub-ms).
+    pub fn fuzzy_fixes(&self, canon: &str) -> &[(&'static str, f32)] {
+        self.fuzzy_variants
+            .get(canon)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 }
 

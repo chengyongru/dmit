@@ -143,7 +143,7 @@ impl DmitSession {
             candidates: Vec::new(),
             selected_idx: 0,
             last_word_tok: TOK_BOS,
-            context_tokens: VecDeque::with_capacity(16),
+            context_tokens: VecDeque::with_capacity(24),
             last_kind: LastCommittedKind::None,
             last_commit: None,
             prev_commit_before_flip: None,
@@ -588,6 +588,7 @@ impl DmitSession {
                     } else {
                         LastCommittedKind::Chinese
                     };
+                    self.record_punct_context(&smart);
                     if smart.len() == 1 && smart.starts_with(ch) {
                         return KeyAction::PassThrough;
                     }
@@ -894,20 +895,93 @@ impl DmitSession {
                 LastCommittedKind::Chinese
             };
         }
+        self.record_punct_context(emitted_punct);
         full_out
     }
 
+    /// Propagate Chinese discourse punctuation (`，。！？、：；`) into both Kneser-Ney `last_word_tok`
+    /// and the 2-layer Char-Hybrid GRU `context_tokens` so multi-clause typing stays coherent.
+    fn record_punct_context(&mut self, emitted_punct: &str) {
+        for p_ch in emitted_punct.chars() {
+            if !matches!(p_ch, '，' | '。' | '？' | '！' | '、' | '：' | '；') {
+                continue;
+            }
+            self.last_word_tok = self
+                .engine
+                .lexicon
+                .lookup_punct_tok(p_ch)
+                .unwrap_or(TOK_BOS);
+            if let Some(lm) = &self.engine.microlm {
+                if lm.is_char_hybrid() {
+                    let pt = lm.encode_char(p_ch);
+                    if pt != crate::lexicon::TOK_UNK_CN && pt != TOK_BOS {
+                        if self.context_tokens.len() >= 24 {
+                            self.context_tokens.pop_front();
+                        }
+                        self.context_tokens.push_back(pt);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Prime session state with prior committed text (e.g. `"以后作为独立 Release Data Asset 上传，"`)
+    /// for coherent multi-clause benchmarks and tests.
+    pub fn feed_committed_context(&mut self, committed_text: &str) {
+        self.on_focus_change();
+        let trimmed = committed_text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(last_ch) = trimmed.chars().last() {
+            self.last_kind = if last_ch.is_ascii_digit() {
+                LastCommittedKind::Digit
+            } else if last_ch.is_ascii() {
+                LastCommittedKind::AsciiWord
+            } else {
+                LastCommittedKind::Chinese
+            };
+            if let Some(pt) = self.engine.lexicon.lookup_punct_tok(last_ch) {
+                self.last_word_tok = pt;
+            }
+        }
+        if let Some(lm) = &self.engine.microlm {
+            if lm.is_char_hybrid() {
+                let mut enc = Vec::new();
+                lm.encode_mixed_text(trimmed, &mut enc);
+                for t in enc {
+                    if t != TOK_BOS {
+                        if self.context_tokens.len() >= 24 {
+                            self.context_tokens.pop_front();
+                        }
+                        self.context_tokens.push_back(t);
+                    }
+                }
+            }
+        }
+    }
+
     fn boost_user_choice(&mut self, raw_key: &str, text: &str, delta: f32) {
-        if raw_key.is_empty() || text.is_empty() {
+        if raw_key.is_empty()
+            || text.is_empty()
+            || raw_key.len() > 36
+            || text.chars().count() > 20
+        {
             return;
         }
         let lower_raw = raw_key.to_ascii_lowercase();
         let full_k = format!("{lower_raw}\t{text}");
         let entry = self.user_boosts.entry(full_k).or_insert(0.0);
         *entry = (*entry + delta).clamp(-4.0, 12.0);
-        if !text.is_ascii() {
+        if !text.is_ascii() && text.chars().count() <= 6 {
             let word_entry = self.user_boosts.entry(text.to_string()).or_insert(0.0);
             *word_entry = (*word_entry + delta * 0.5).clamp(-3.0, 6.0);
+        }
+        if self.user_boosts.len() > 512 {
+            let mut pairs: Vec<(String, f32)> = self.user_boosts.drain().collect();
+            pairs.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+            pairs.truncate(384);
+            self.user_boosts.extend(pairs);
         }
         self.persist_user_history();
     }
@@ -989,7 +1063,7 @@ impl DmitSession {
                 lm.encode_mixed_text(committed, &mut enc);
                 for t in enc {
                     if t != TOK_BOS {
-                        if self.context_tokens.len() >= 16 {
+                        if self.context_tokens.len() >= 24 {
                             self.context_tokens.pop_front();
                         }
                         self.context_tokens.push_back(t);
