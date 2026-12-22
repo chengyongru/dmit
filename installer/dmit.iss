@@ -1,6 +1,6 @@
 #define MyAppName "DMIT"
 #define MyAppFullName "DMIT - Don't Make Me Input Twice"
-#define MyAppVersion "0.1.0-alpha.6"
+#define MyAppVersion "0.2.0-alpha.1"
 #define MyAppPublisher "chengyongru"
 #define MyAppURL "https://github.com/chengyongru/dmit"
 

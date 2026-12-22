@@ -404,6 +404,92 @@ impl Lexicon {
         }
     }
 
+    /// Look up Chinese multi-syllable dictionary words whose full pinyin starts with `canon_prefix`
+    /// (`prefix_syls` exact syllables) followed by `tail_initials.len()` (`2..=3`) canonical
+    /// syllables whose initial consonants match `tail_initials` (e.g. `woxz` -> `woxianzai` = "我现在").
+    pub fn lookup_chinese_mixed_jianpin_tail<'a>(
+        &'a self,
+        canon_prefix: &str,
+        prefix_syls: u8,
+        tail_initials: &str,
+        syllables: &crate::syllable::SyllableAutomaton,
+        max_results: usize,
+        out: &mut Vec<LexItem<'a>>,
+    ) {
+        fn matches_initials_seq(
+            rem: &str,
+            inits: &[u8],
+            syllables: &crate::syllable::SyllableAutomaton,
+        ) -> bool {
+            if inits.is_empty() {
+                return rem.is_empty();
+            }
+            let rb = rem.as_bytes();
+            if rb.len() < inits.len() || rb.len() > inits.len() * 6 || rb[0] != inits[0] {
+                return false;
+            }
+            let max_l = 6.min(rb.len() - (inits.len() - 1));
+            for l in 1..=max_l {
+                if syllables.is_canonical(&rem[..l])
+                    && matches_initials_seq(&rem[l..], &inits[1..], syllables)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        out.clear();
+        let t_bytes = tail_initials.as_bytes();
+        let c_bytes = canon_prefix.as_bytes();
+        let entries = self.entries_slice();
+        if entries.is_empty()
+            || c_bytes.is_empty()
+            || c_bytes.len() > 24
+            || !(2..=3).contains(&t_bytes.len())
+        {
+            return;
+        }
+        let mut target_buf = [0u8; 26];
+        target_buf[..c_bytes.len()].copy_from_slice(c_bytes);
+        target_buf[c_bytes.len()] = t_bytes[0];
+        let target = &target_buf[..c_bytes.len() + 1];
+        let expected_syls = prefix_syls.saturating_add(t_bytes.len() as u8);
+
+        let (mut idx, b_hi) = self.lower_bound_in_bucket(entries, target);
+        let mut scanned = 0usize;
+        while idx < b_hi && scanned < 256 {
+            let e = &entries[idx];
+            let kb = self.key_bytes(e);
+            if !kb.starts_with(target) {
+                break;
+            }
+            if (e.flags & FLAG_CHINESE) != 0
+                && e.syllable_count == expected_syls
+                && kb.len() >= c_bytes.len() + t_bytes.len()
+                && kb.len() <= c_bytes.len() + t_bytes.len() * 6
+            {
+                if let Some(item) = self.decode_entry(e) {
+                    if matches_initials_seq(&item.key[c_bytes.len()..], t_bytes, syllables) {
+                        if let Some(prev) = out.iter_mut().find(|p| p.word == item.word) {
+                            if item.log_prob > prev.log_prob {
+                                *prev = item;
+                            }
+                        } else {
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+            idx += 1;
+            scanned += 1;
+        }
+        out.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+        if out.len() > max_results {
+            out.truncate(max_results);
+        }
+    }
+
     #[inline]
     fn entries_slice(&self) -> &[LexEntryRaw] {
         let end = self.entries_off + self.num_entries * std::mem::size_of::<LexEntryRaw>();

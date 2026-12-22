@@ -2,11 +2,12 @@
 //! `--verify-production` gate + `--benchmark` 6-track public recall evaluator +
 //! `--render-ui-preview` Light/Dark Direct2D Liquid Glass visual verifier.
 
-use dmit_core::{DmitEngine, DmitSession, KeyAction, KeyInput};
+use dmit_core::{DmitEngine, DmitSession, KeyAction, KeyInput, SegKind};
 use dmit_tsf::candidate_ui::{CandidatePopup, PopupEvent, UiTheme};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -1282,6 +1283,219 @@ unsafe extern "system" fn wb_wnd_proc(
     }
 }
 
+fn dump_lattice_train(
+    engine: Arc<DmitEngine>,
+    in_tsv: &Path,
+    out_bin: &Path,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    let content = std::fs::read_to_string(in_tsv)
+        .map_err(|e| format!("failed to read {}: {e}", in_tsv.display()))?;
+
+    struct QueryRow {
+        regime_id: u8,
+        prev_ctx: String,
+        raw_keys: String,
+        target: String,
+    }
+
+    let mut rows: Vec<QueryRow> = Vec::new();
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let regime_id = cols[0].parse::<u8>().unwrap_or(0);
+        let prev_ctx = cols[1].to_string();
+        let raw_keys = cols[2].to_string();
+        let target = cols[3].to_string();
+        if raw_keys.is_empty() || target.is_empty() {
+            continue;
+        }
+        rows.push(QueryRow {
+            regime_id,
+            prev_ctx,
+            raw_keys,
+            target,
+        });
+    }
+
+    let total_rows = rows.len();
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(24)
+        .max(1);
+    let chunk_size = total_rows.div_ceil(n_threads).max(1);
+    let chunks: Vec<&[QueryRow]> = rows.chunks(chunk_size).collect();
+
+    let mut chunk_results: Vec<(Vec<u8>, usize, usize)> = Vec::with_capacity(chunks.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let eng = engine.clone();
+            handles.push(scope.spawn(move || {
+                let mut buf: Vec<u8> = Vec::with_capacity(chunk.len() * 1024);
+                let mut kept = 0usize;
+                let mut oracle_hits = 0usize;
+                let cfg = dmit_core::DecodeConfig::default();
+                let mut lm_ctx = Vec::with_capacity(32);
+
+                for row in chunk {
+                    let (last_word_tok, last_kind) = if row.prev_ctx.is_empty() {
+                        lm_ctx.clear();
+                        (0u16, SegKind::Space)
+                    } else {
+                        if let Some(lm) = &eng.microlm {
+                            lm.encode_mixed_text(&row.prev_ctx, &mut lm_ctx);
+                            if lm_ctx.len() > 20 {
+                                let drop_n = lm_ctx.len() - 20;
+                                lm_ctx.drain(..drop_n);
+                            }
+                        } else {
+                            lm_ctx.clear();
+                        }
+                        let tail_ch = row.prev_ctx.trim().chars().last();
+                        let last_tok = tail_ch
+                            .and_then(|c| eng.lexicon.lookup_punct_tok(c))
+                            .unwrap_or(0);
+                        let last_k = match tail_ch {
+                            Some(c) if c.is_ascii() => SegKind::English,
+                            Some(_) => SegKind::Chinese,
+                            None => SegKind::Space,
+                        };
+                        (last_tok, last_k)
+                    };
+
+                    let dump = eng.decoder.dump_training_lattice(
+                        &row.raw_keys,
+                        &eng.lexicon,
+                        eng.microlm.as_ref(),
+                        last_word_tok,
+                        last_kind,
+                        &lm_ctx,
+                        &cfg,
+                        24,
+                    );
+                    if dump.paths.len() < 2 || dump.unique_edges.is_empty() {
+                        continue;
+                    }
+
+                    let tgt_norm = normalize_cmp(&row.target);
+                    let enforce_case = row.raw_keys.bytes().any(|b| b.is_ascii_uppercase())
+                        || row.target.is_ascii();
+
+                    let mut path_scores: Vec<(f32, u8)> = Vec::with_capacity(dump.paths.len());
+                    let mut max_acc = 0.0f32;
+                    let mut min_acc = 1.0f32;
+                    let mut any_exact = false;
+
+                    for p in &dump.paths {
+                        let p_norm = normalize_cmp(&p.text);
+                        let exact = if enforce_case {
+                            p.text == row.target
+                        } else {
+                            p_norm == tgt_norm
+                        };
+                        let max_len = p_norm.chars().count().max(tgt_norm.chars().count()).max(1);
+                        let ed = edit_distance_chars(&p_norm, &tgt_norm);
+                        let mut cacc = (1.0 - (ed as f32 / max_len as f32)).max(0.0);
+                        if exact {
+                            cacc = 1.0;
+                            any_exact = true;
+                        } else if p_norm == tgt_norm && enforce_case {
+                            cacc = 0.85;
+                        }
+                        if cacc > max_acc {
+                            max_acc = cacc;
+                        }
+                        if cacc < min_acc {
+                            min_acc = cacc;
+                        }
+                        path_scores.push((cacc, u8::from(exact)));
+                    }
+
+                    if max_acc - min_acc <= 1e-4 {
+                        continue;
+                    }
+                    if any_exact {
+                        oracle_hits += 1;
+                    }
+                    kept += 1;
+
+                    let n_edges = dump.unique_edges.len() as u16;
+                    let n_paths = dump.paths.len() as u16;
+                    buf.extend_from_slice(&n_edges.to_le_bytes());
+                    buf.extend_from_slice(&n_paths.to_le_bytes());
+                    buf.push(row.regime_id);
+                    buf.extend_from_slice(&[0u8; 3]);
+
+                    for ef in &dump.unique_edges {
+                        for &val in &ef.v {
+                            buf.extend_from_slice(&val.to_le_bytes());
+                        }
+                    }
+
+                    for (pi, p) in dump.paths.iter().enumerate() {
+                        let (cacc, is_ex) = path_scores[pi];
+                        buf.extend_from_slice(&cacc.to_le_bytes());
+                        buf.push(is_ex);
+                        buf.push(p.steps.len().min(255) as u8);
+                        buf.extend_from_slice(&0u16.to_le_bytes());
+                        for &tv in &p.tail_feats {
+                            buf.extend_from_slice(&tv.to_le_bytes());
+                        }
+                        for st in p.steps.iter().take(255) {
+                            buf.extend_from_slice(&st.edge_idx.to_le_bytes());
+                            buf.push(st.prev_kind);
+                            buf.push(0u8);
+                            buf.extend_from_slice(&st.kn_delta.to_le_bytes());
+                        }
+                    }
+                }
+                (buf, kept, oracle_hits)
+            }));
+        }
+        for h in handles {
+            chunk_results.push(h.join().expect("lattice dump worker panic"));
+        }
+    });
+
+    let total_kept: usize = chunk_results.iter().map(|r| r.1).sum();
+    let total_oracle: usize = chunk_results.iter().map(|r| r.2).sum();
+    if let Some(parent) = out_bin.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut f = std::io::BufWriter::new(
+        std::fs::File::create(out_bin)
+            .map_err(|e| format!("failed to create {}: {e}", out_bin.display()))?,
+    );
+    f.write_all(b"DMITDMP1")
+        .map_err(|e| format!("write magic failed: {e}"))?;
+    f.write_all(&1u32.to_le_bytes())
+        .map_err(|e| format!("write version failed: {e}"))?;
+    f.write_all(&(total_kept as u32).to_le_bytes())
+        .map_err(|e| format!("write count failed: {e}"))?;
+    for (buf, _, _) in &chunk_results {
+        f.write_all(buf)
+            .map_err(|e| format!("write chunk failed: {e}"))?;
+    }
+    f.flush().map_err(|e| format!("flush failed: {e}"))?;
+
+    let total_bytes: usize = 16 + chunk_results.iter().map(|r| r.0.len()).sum::<usize>();
+    println!(
+        "[DMIT Dump] input={} kept={} oracle_reachable={} ({:.1}%) | {:.2} MB | {:.2}s ({} threads)",
+        total_rows,
+        total_kept,
+        total_oracle,
+        100.0 * (total_oracle as f64) / (total_kept.max(1) as f64),
+        (total_bytes as f64) / (1024.0 * 1024.0),
+        t0.elapsed().as_secs_f64(),
+        n_threads
+    );
+    Ok(())
+}
+
 fn main() {
     let data_dir = locate_data_dir();
     let engine = match DmitEngine::from_data_dir(&data_dir) {
@@ -1315,6 +1529,22 @@ fn main() {
             .and_then(|s| s.parse::<f32>().ok());
         if let Err(err) = run_public_benchmark(engine, &bench_path, nn_weight_override) {
             eprintln!("[DMIT Benchmark] FAILED: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--dump-lattice-train") {
+        let Some(in_tsv) = args.get(pos + 1).map(PathBuf::from) else {
+            eprintln!("Usage: dmit-workbench --dump-lattice-train <queries.tsv> <out.bin>");
+            std::process::exit(1);
+        };
+        let Some(out_bin) = args.get(pos + 2).map(PathBuf::from) else {
+            eprintln!("Usage: dmit-workbench --dump-lattice-train <queries.tsv> <out.bin>");
+            std::process::exit(1);
+        };
+        if let Err(err) = dump_lattice_train(engine, &in_tsv, &out_bin) {
+            eprintln!("[DMIT Dump] FAILED: {err}");
             std::process::exit(1);
         }
         return;

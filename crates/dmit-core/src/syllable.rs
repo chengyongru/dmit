@@ -3,6 +3,10 @@
 //! 1. Cross-hand rollover transpositions (`laing -> liang`, `shaung -> shuang`, `zhagn -> zhang`)
 //! 2. Accidental double-tap key bounce (`keneeng -> ke + neng`, `shuurufa -> shu + ru + fa`)
 //! 3. Multi-syllable consonant vowel-drop abbreviations (`doubshi -> dou + bu + shi`, `bshi -> bu + shi`)
+//! 4. Mandarin flat/retroflex & front/back nasal fuzzy pinyin (`z<->zh`, `s<->sh`, `-in<->-ing`, ...)
+//!
+//! Emits purely structural `SyllableEdit` tags (zero hand-tuned float penalties); all
+//! probabilistic weights are learned end-to-end by `NeuralLatticeScorer`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -94,40 +98,136 @@ pub fn trailing_onset_common_chars(onset: &str) -> &'static [(&'static str, &'st
     }
 }
 
+/// Pure structural edit classification for a syllable alignment (zero magic penalties).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum SyllableEdit {
+    Exact = 0,
+    UmlautAlias = 1,
+    RolloverHot = 2,
+    RolloverCold = 3,
+    RolloverCanon = 4,
+    DoubleTap = 5,
+    VowelDropAbbrev = 6,
+    FuzzyRetroflex = 7,
+    FuzzyNasal = 8,
+}
+
+impl SyllableEdit {
+    #[inline]
+    pub fn is_exact(self) -> bool {
+        self == Self::Exact
+    }
+
+    #[inline]
+    pub fn is_transposed_or_typo(self) -> bool {
+        matches!(
+            self,
+            Self::RolloverHot
+                | Self::RolloverCold
+                | Self::RolloverCanon
+                | Self::DoubleTap
+                | Self::VowelDropAbbrev
+        )
+    }
+
+    #[inline]
+    pub fn is_abbrev(self) -> bool {
+        self == Self::VowelDropAbbrev
+    }
+
+    #[inline]
+    pub fn is_fuzzy(self) -> bool {
+        matches!(self, Self::FuzzyRetroflex | Self::FuzzyNasal)
+    }
+
+    /// Structural priority rank for deterministic branch ordering (lower is preferred).
+    #[inline]
+    pub fn structural_rank(self) -> u8 {
+        self as u8
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SyllableMatch {
     pub canonical: &'static str,
     pub end_pos: usize,
-    /// Log-probability penalty (0.0 for exact canonical syllable; negative for typo tolerance).
-    pub penalty: f32,
-    pub is_transposed: bool,
-    /// True for accidental double-tap key bounce collapse (`keneeng -> ke+neng`).
-    pub is_double_tap: bool,
-    /// True for single-consonant dropped-vowel expansion (valid only inside multi-syllable phrases).
-    pub is_abbrev: bool,
-    /// True for Mandarin flat/retroflex or front/back nasal fuzzy pinyin (`s<->sh`, `z<->zh`, `in<->ing`, ...).
-    pub is_fuzzy: bool,
+    pub edit: SyllableEdit,
+}
+
+impl SyllableMatch {
+    #[inline]
+    pub fn is_exact(&self) -> bool {
+        self.edit.is_exact()
+    }
+
+    #[inline]
+    pub fn is_transposed(&self) -> bool {
+        self.edit.is_transposed_or_typo()
+    }
+
+    #[inline]
+    pub fn is_abbrev(&self) -> bool {
+        self.edit.is_abbrev()
+    }
+
+    #[inline]
+    pub fn is_fuzzy(&self) -> bool {
+        self.edit.is_fuzzy()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SylTrieNode {
+    next: [u16; 26],
+    canon: Option<&'static str>,
+    is_standard: bool,
 }
 
 pub struct SyllableAutomaton {
-    exact: HashSet<&'static str>,
-    /// Maps non-canonical (or biomechanically common swapped) lowercase keys -> Vec<(canonical, penalty)>
-    variants: HashMap<String, Vec<(&'static str, f32)>>,
+    trie: Vec<SylTrieNode>,
+    /// Maps non-canonical (or biomechanically common swapped) lowercase keys -> Vec<(canonical, SyllableEdit)>
+    variants: HashMap<String, Vec<(&'static str, SyllableEdit)>>,
     /// Mandarin fuzzy pinyin variants (`z<->zh`, `c<->ch`, `s<->sh`, `-in<->-ing`, `-en<->-eng`, `-an<->-ang`)
-    fuzzy_variants: HashMap<&'static str, Vec<(&'static str, f32)>>,
+    fuzzy_variants: HashMap<&'static str, Vec<(&'static str, SyllableEdit)>>,
     max_len: usize,
 }
 
 impl SyllableAutomaton {
     pub fn new() -> Self {
         let mut exact = HashSet::with_capacity(512);
+        let mut trie = vec![SylTrieNode {
+            next: [0; 26],
+            canon: None,
+            is_standard: false,
+        }];
         let mut max_len = 0usize;
         for &syl in CANONICAL_SYLLABLES {
             exact.insert(syl);
             max_len = max_len.max(syl.len());
+            let mut cur = 0usize;
+            for &b in syl.as_bytes() {
+                let idx = (b - b'a') as usize;
+                let nxt = trie[cur].next[idx] as usize;
+                if nxt == 0 {
+                    let nid = trie.len() as u16;
+                    trie.push(SylTrieNode {
+                        next: [0; 26],
+                        canon: None,
+                        is_standard: false,
+                    });
+                    trie[cur].next[idx] = nid;
+                    cur = nid as usize;
+                } else {
+                    cur = nxt;
+                }
+            }
+            trie[cur].canon = Some(syl);
+            trie[cur].is_standard = !matches!(syl, "m" | "n" | "ng" | "hm" | "hng");
         }
 
-        let mut variants: HashMap<String, Vec<(&'static str, f32)>> = HashMap::with_capacity(2048);
+        let mut variants: HashMap<String, Vec<(&'static str, SyllableEdit)>> =
+            HashMap::with_capacity(2048);
 
         for &syl in CANONICAL_SYLLABLES {
             let bytes = syl.as_bytes();
@@ -167,69 +267,100 @@ impl SyllableAutomaton {
                 );
 
                 if !exact.contains(key.as_str()) {
-                    let penalty = if is_cross_hand_hot { -1.15 } else { -2.05 };
+                    let edit = if is_cross_hand_hot {
+                        SyllableEdit::RolloverHot
+                    } else {
+                        SyllableEdit::RolloverCold
+                    };
                     let list = variants.entry(key).or_default();
                     if !list.iter().any(|(c, _)| *c == syl) {
-                        list.push((syl, penalty));
+                        list.push((syl, edit));
                     }
                 } else if is_cross_hand_hot && bytes.len() >= 4 {
-                    let penalty = -2.85;
                     let list = variants.entry(key).or_default();
                     if !list.iter().any(|(c, _)| *c == syl) {
-                        list.push((syl, penalty));
+                        list.push((syl, SyllableEdit::RolloverCanon));
                     }
                 }
             }
         }
 
         for (alias, canon) in [("lue", "lve"), ("nue", "nve"), ("lu", "lv"), ("nu", "nv")] {
-            variants.entry(alias.to_string()).or_default().push((canon, -0.15));
+            variants
+                .entry(alias.to_string())
+                .or_default()
+                .push((canon, SyllableEdit::UmlautAlias));
         }
 
         for list in variants.values_mut() {
-            list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            list.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
         }
 
         // Mandarin fuzzy pinyin pairs (`z<->zh`, `c<->ch`, `s<->sh`, `-in<->-ing`, `-en<->-eng`, `-an<->-ang`)
-        let mut fuzzy_variants: HashMap<&'static str, Vec<(&'static str, f32)>> =
+        let mut fuzzy_variants: HashMap<&'static str, Vec<(&'static str, SyllableEdit)>> =
             HashMap::with_capacity(256);
-        let mut add_fuzzy = |src: &'static str, dst: &'static str, pen: f32| {
+        let mut add_fuzzy = |src: &'static str, dst: &'static str, edit: SyllableEdit| {
             if src != dst {
                 let list = fuzzy_variants.entry(src).or_default();
                 if !list.iter().any(|(c, _)| *c == dst) {
-                    list.push((dst, pen));
+                    list.push((dst, edit));
                 }
             }
         };
         for &syl in CANONICAL_SYLLABLES {
-            // Retroflex <-> flat (`zh<->z`, `ch<->c`, `sh<->s`)
             if syl.starts_with("zh") || syl.starts_with("ch") || syl.starts_with("sh") {
                 let flat = format!("{}{}", &syl[..1], &syl[2..]);
                 if let Some(&dst) = exact.get(flat.as_str()) {
-                    add_fuzzy(syl, dst, -2.85);
-                    add_fuzzy(dst, syl, -2.85);
+                    add_fuzzy(syl, dst, SyllableEdit::FuzzyRetroflex);
+                    add_fuzzy(dst, syl, SyllableEdit::FuzzyRetroflex);
                 }
             }
-            // Back nasal <-> front nasal (`-ing<->-in`, `-eng<->-en`, `-ang<->-an`)
             if syl.ends_with("ing") || syl.ends_with("eng") || syl.ends_with("ang") {
                 let front = &syl[..syl.len() - 1];
                 if let Some(&dst) = exact.get(front) {
-                    add_fuzzy(syl, dst, -2.85);
-                    add_fuzzy(dst, syl, -2.85);
+                    add_fuzzy(syl, dst, SyllableEdit::FuzzyNasal);
+                    add_fuzzy(dst, syl, SyllableEdit::FuzzyNasal);
                 }
             }
         }
 
         Self {
-            exact,
+            trie,
             variants,
             fuzzy_variants,
             max_len: max_len.max(6),
         }
     }
 
+    #[inline]
+    fn trie_lookup(&self, s: &str) -> Option<(Option<&'static str>, bool)> {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() || bytes.len() > self.max_len {
+            return None;
+        }
+        let mut cur = 0usize;
+        for &b in bytes {
+            if !b.is_ascii_lowercase() {
+                return None;
+            }
+            let nxt = self.trie[cur].next[(b - b'a') as usize] as usize;
+            if nxt == 0 {
+                return None;
+            }
+            cur = nxt;
+        }
+        Some((self.trie[cur].canon, self.trie[cur].is_standard))
+    }
+
+    #[inline]
     pub fn is_canonical(&self, s: &str) -> bool {
-        self.exact.contains(s)
+        matches!(self.trie_lookup(s), Some((Some(_), _)))
+    }
+
+    /// True if `s` is a canonical Mandarin syllable excluding consonant-only interjections (`m/n/ng/hm/hng`).
+    #[inline]
+    pub fn is_standard_syllable(&self, s: &str) -> bool {
+        matches!(self.trie_lookup(s), Some((Some(_), true)))
     }
 
     /// Match all valid (exact + rollover + double-tap bounce + multi-syllable consonant abbrev)
@@ -243,33 +374,37 @@ impl SyllableAutomaton {
         }
 
         let max_end = (start + self.max_len).min(n);
+        let mut trie_cur: Option<usize> = Some(0);
         for end in (start + 1)..=max_end {
-            if !bytes[end - 1].is_ascii_lowercase() {
+            let b = bytes[end - 1];
+            if !b.is_ascii_lowercase() {
                 break;
             }
-            let slice = &input[start..end];
-            if let Some(&canon) = self.exact.get(slice) {
-                out.push(SyllableMatch {
-                    canonical: canon,
-                    end_pos: end,
-                    penalty: 0.0,
-                    is_transposed: false,
-                    is_double_tap: false,
-                    is_abbrev: false,
-                    is_fuzzy: false,
-                });
+            if let Some(c) = trie_cur {
+                let nxt = self.trie[c].next[(b - b'a') as usize] as usize;
+                if nxt != 0 {
+                    trie_cur = Some(nxt);
+                    if let Some(canon) = self.trie[nxt].canon {
+                        out.push(SyllableMatch {
+                            canonical: canon,
+                            end_pos: end,
+                            edit: SyllableEdit::Exact,
+                        });
+                    }
+                } else {
+                    trie_cur = None;
+                }
             }
-            if let Some(vars) = self.variants.get(slice) {
-                for &(canon, pen) in vars {
-                    out.push(SyllableMatch {
-                        canonical: canon,
-                        end_pos: end,
-                        penalty: pen,
-                        is_transposed: pen < -0.5,
-                        is_double_tap: false,
-                        is_abbrev: false,
-                        is_fuzzy: false,
-                    });
+            if end - start >= 2 {
+                let slice = &input[start..end];
+                if let Some(vars) = self.variants.get(slice) {
+                    for &(canon, edit) in vars {
+                        out.push(SyllableMatch {
+                            canonical: canon,
+                            end_pos: end,
+                            edit,
+                        });
+                    }
                 }
             }
         }
@@ -281,7 +416,6 @@ impl SyllableAutomaton {
                 break;
             }
             let seg = &bytes[start..end];
-            // Find first adjacent duplicate byte inside `seg`
             let mut dup_idx = None;
             let mut dup_count = 0usize;
             for k in 0..(seg.len() - 1) {
@@ -302,21 +436,18 @@ impl SyllableAutomaton {
                             continue;
                         }
                         // Never collapse a real zero-initial boundary like `ma+a` (`吗啊` in `nishuodeguoqumaa`),
-                        // `ba+a`, `la+a`, `ta+a`, or `da+an` (`答案`) / `fa+an` (`法案`), while keeping
-                        // fast-typing double-tap recovery intact (`haao->hao`, `laai->lai`, `keneeng->ke+neng`).
+                        // `ba+a`, `la+a`, `ta+a`, or `da+an` (`答案`) / `fa+an` (`法案`).
                         let left_part = &input[start..start + k + 1];
                         let right_part = &input[start + k + 1..end];
-                        if self.exact.contains(left_part)
-                            && (right_part == "a"
-                                || (seg[k] == b'a' && right_part == "an"))
+                        if self.is_canonical(left_part)
+                            && (right_part == "a" || (seg[k] == b'a' && right_part == "an"))
                         {
                             continue;
                         }
                         buf[..=k].copy_from_slice(&seg[..=k]);
                         buf[k + 1..collapsed_len].copy_from_slice(&seg[k + 2..]);
                         if let Ok(collapsed) = std::str::from_utf8(&buf[..collapsed_len]) {
-                            if let Some(&canon) = self.exact.get(collapsed) {
-                                let pen = if collapsed_len >= 3 { -2.65 } else { -3.15 };
+                            if let Some((Some(canon), _)) = self.trie_lookup(collapsed) {
                                 if !out
                                     .iter()
                                     .any(|m| m.canonical == canon && m.end_pos == end)
@@ -324,11 +455,7 @@ impl SyllableAutomaton {
                                     out.push(SyllableMatch {
                                         canonical: canon,
                                         end_pos: end,
-                                        penalty: pen,
-                                        is_transposed: true,
-                                        is_double_tap: true,
-                                        is_abbrev: false,
-                                        is_fuzzy: false,
+                                        edit: SyllableEdit::DoubleTap,
                                     });
                                 }
                             }
@@ -338,11 +465,8 @@ impl SyllableAutomaton {
             }
         }
 
-        // Single-consonant dropped-vowel expansion (only usable inside multi-syllable dictionary phrases,
-        // and only when immediately followed by another consonant, e.g. `b` before `s` in `doubshi`,
-        // never when followed by a vowel like `d` before `o` in `docume`, and NEVER tearing a valid
-        // Mandarin syllable coda (`-n` after a/e/i/u, `-g` after `n`, `-r` after `e`) into a phantom char
-        // like `huigun + gangcai` -> `hui + gu + n(i) + gangcai` = "回顾你刚才").
+        // Single-consonant dropped-vowel expansion (strictly inside multi-syllable dictionary words
+        // when followed by another consonant, never tearing valid Mandarin syllable codas).
         let is_coda_letter = start > 0
             && match bytes[start] {
                 b'n' => matches!(bytes[start - 1], b'a' | b'e' | b'i' | b'u'),
@@ -360,24 +484,19 @@ impl SyllableAutomaton {
                 out.push(SyllableMatch {
                     canonical: canon,
                     end_pos: start + 1,
-                    penalty: -2.95,
-                    is_transposed: true,
-                    is_double_tap: false,
-                    is_abbrev: true,
-                    is_fuzzy: false,
+                    edit: SyllableEdit::VowelDropAbbrev,
                 });
             }
         }
     }
 
-    /// Quick helper to check if a single non-canonical token has a biomechanical rollover fix.
-    pub fn rollover_fixes(&self, s: &str) -> &[(&'static str, f32)] {
+    /// Biomechanical rollover / umlaut fixes for a standalone non-canonical token.
+    pub fn rollover_fixes(&self, s: &str) -> &[(&'static str, SyllableEdit)] {
         self.variants.get(s).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
-    /// Mandarin flat/retroflex & front/back nasal fuzzy fixes for a canonical syllable
-    /// (queried selectively for short multi-syllable dictionary words to keep latency sub-ms).
-    pub fn fuzzy_fixes(&self, canon: &str) -> &[(&'static str, f32)] {
+    /// Mandarin flat/retroflex & front/back nasal fuzzy fixes for a canonical syllable.
+    pub fn fuzzy_fixes(&self, canon: &str) -> &[(&'static str, SyllableEdit)] {
         self.fuzzy_variants
             .get(canon)
             .map(|v| v.as_slice())

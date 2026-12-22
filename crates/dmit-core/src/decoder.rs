@@ -1,17 +1,26 @@
-//! Co-axial Zero-Shift Bilingual + Rollover/Bounce/Vowel-Drop Beam-Viterbi Lattice Decoder
-//! with zero-clone borrowed Backpointer Arena (`O(N)` linear speed even on 200+ char inputs),
-//! CSR Kneser-Ney Word Bigram LM, and Prefix-Trie AVX2 Self-Normalized Char-Hybrid GRU Rescoring.
+//! Deterministic Byte-Span Lattice Skeleton + End-to-End Neural Lattice Scorer (`DMITMLM3`).
+//!
+//! Architectural split:
+//!   1. **Skeleton** (100% deterministic): Lexicon Trie + biomechanical rollover/bounce/vowel-drop/fuzzy
+//!      automaton + right-edge partial completion + non-pinyin inline English & alphanumeric code
+//!      span proposal with exact `(raw_start..raw_end)` byte alignment and instant `user_boosts`.
+//!   2. **Brain** (100% learned): Stage-1 `EdgeTransitionNet` scores every edge across all 5
+//!      predecessor kinds inside the O(N) Viterbi beam; Stage-2 `PathRerankNet` fuses path-level
+//!      observables with Prefix-Trie AVX2 2-layer Char+EN GRU sequence statistics.
 
 use crate::lexicon::{LexItem, Lexicon, FLAG_TECH_CLI, TOK_BOS, TOK_NUM, TOK_UNK_CN, TOK_UNK_EN};
-use crate::microlm::{GruState, MicroLm};
-use crate::syllable::{trailing_onset_common_chars, SyllableAutomaton, SyllableMatch};
+use crate::microlm::{GruState, MicroLm, SeqLmStats};
+use crate::scorer::{
+    ef, pf, EdgeFeat, NeuralLatticeScorer, PathFeat, NUM_EDGE_FEATS, NUM_KINDS,
+};
+use crate::syllable::{trailing_onset_common_chars, SyllableAutomaton, SyllableEdit, SyllableMatch};
 use std::collections::{HashMap, HashSet};
 
 const MAX_PHRASE_SYLS: usize = 6;
 const MAX_DECODE_BYTES: usize = 220;
 const LAUGH_12: &str = "哈哈哈哈哈哈哈哈哈哈哈哈";
 
-/// High-frequency short English stopwords & developer acronyms that must NEVER be hijacked by 简拼.
+/// High-frequency short English stopwords & developer acronyms that must NEVER be hijacked by jianpin.
 const ENGLISH_PROTECTED_ABBR: &[&str] = &[
     "go", "do", "to", "so", "we", "be", "at", "or", "of", "in", "on", "is", "it", "if", "as",
     "am", "by", "my", "us", "vs", "no", "ok", "hi", "cd", "ls", "rm", "cp", "mv", "ps", "df",
@@ -24,7 +33,7 @@ const ENGLISH_PROTECTED_ABBR: &[&str] = &[
     "sql", "css", "dom", "pdf", "zip", "tar", "wsl", "tsf", "ime", "dll", "exe",
 ];
 
-/// Curated everyday non-pinyin English acronyms and connectors allowed inside unbroken zero-shift mixed streams.
+/// Curated everyday non-pinyin English acronyms allowed inside unbroken zero-shift mixed streams.
 const COMMON_INLINE_EN_ACRONYMS: &[&str] = &[
     "vs", "vip", "ppt", "pdf", "ktv", "bbc", "cbs", "cms", "ceo", "cfo", "cto", "coo", "usb",
     "ssd", "hdd", "nvme", "hlsl", "glsl", "wgsl", "nfc", "led", "lcd", "oled", "hdmi", "rgb",
@@ -32,92 +41,92 @@ const COMMON_INLINE_EN_ACRONYMS: &[&str] = &[
     "aptech", "the", "xbox", "steam", "excel",
 ];
 
-/// Everyday bilingual English words & acronyms missing from `en.dict.yaml` (note: DMITMLM2
-/// already trained on these tokens in the 232k bilingual corpus, so `lm.encode_en_word` resolves them!).
-const CURATED_EXTRA_INLINE_EN: &[(&str, &str, f32)] = &[
-    ("vs", "vs", -7.2),
-    ("pc", "PC", -7.6),
-    ("oa", "OA", -8.0),
-    ("ktv", "KTV", -7.8),
-    ("bbc", "BBC", -7.6),
-    ("cnn", "CNN", -8.0),
-    ("cbs", "CBS", -8.0),
-    ("cms", "CMS", -8.0),
-    ("ceo", "CEO", -7.4),
-    ("cfo", "CFO", -8.2),
-    ("cto", "CTO", -8.0),
-    ("coo", "COO", -8.4),
-    ("vip", "VIP", -7.5),
-    ("ppt", "PPT", -7.4),
-    ("pdf", "PDF", -7.4),
-    ("usb", "USB", -7.6),
-    ("ssd", "SSD", -7.6),
-    ("hdd", "HDD", -8.2),
-    ("nvme", "NVMe", -8.0),
-    ("hlsl", "HLSL", -8.2),
-    ("glsl", "GLSL", -8.2),
-    ("wgsl", "WGSL", -8.2),
-    ("nfc", "NFC", -8.0),
-    ("hdmi", "HDMI", -8.0),
-    ("oled", "OLED", -8.0),
-    ("wifi", "WiFi", -7.4),
-    ("ipad", "iPad", -7.6),
-    ("iphone", "iPhone", -7.4),
-    ("airpods", "AirPods", -8.0),
-    ("macbook", "MacBook", -7.8),
-    ("minecraft", "Minecraft", -7.8),
-    ("excel", "Excel", -7.8),
-    ("steam", "Steam", -7.8),
-    ("xbox", "Xbox", -8.0),
-    ("chatgpt", "ChatGPT", -7.5),
-    ("openai", "OpenAI", -7.6),
-    ("deepseek", "DeepSeek", -7.6),
-    ("kpl", "KPL", -8.2),
-    ("ign", "IGN", -8.2),
-    ("dmp", "DMP", -8.2),
-    ("cfb", "cfb", -8.4),
-    ("nba", "NBA", -8.6),
-    ("iv", "IV", -8.4),
-    ("av", "AV", -8.2),
-    ("garp", "GARP", -8.6),
-    ("bmt", "BMT", -8.6),
+/// Supplementary everyday bilingual English words & acronyms not present in `en.dict.yaml`.
+/// Pure lexical supplement (zero magic float scores); scored by `NeuralLatticeScorer`.
+const CURATED_EXTRA_INLINE_EN: &[(&str, &str)] = &[
+    ("vs", "vs"),
+    ("pc", "PC"),
+    ("oa", "OA"),
+    ("ktv", "KTV"),
+    ("bbc", "BBC"),
+    ("cnn", "CNN"),
+    ("cbs", "CBS"),
+    ("cms", "CMS"),
+    ("ceo", "CEO"),
+    ("cfo", "CFO"),
+    ("cto", "CTO"),
+    ("coo", "COO"),
+    ("vip", "VIP"),
+    ("ppt", "PPT"),
+    ("pdf", "PDF"),
+    ("usb", "USB"),
+    ("ssd", "SSD"),
+    ("hdd", "HDD"),
+    ("nvme", "NVMe"),
+    ("hlsl", "HLSL"),
+    ("glsl", "GLSL"),
+    ("wgsl", "WGSL"),
+    ("nfc", "NFC"),
+    ("hdmi", "HDMI"),
+    ("oled", "OLED"),
+    ("wifi", "WiFi"),
+    ("ipad", "iPad"),
+    ("iphone", "iPhone"),
+    ("airpods", "AirPods"),
+    ("macbook", "MacBook"),
+    ("minecraft", "Minecraft"),
+    ("excel", "Excel"),
+    ("steam", "Steam"),
+    ("xbox", "Xbox"),
+    ("chatgpt", "ChatGPT"),
+    ("openai", "OpenAI"),
+    ("deepseek", "DeepSeek"),
+    ("kpl", "KPL"),
+    ("ign", "IGN"),
+    ("dmp", "DMP"),
+    ("cfb", "cfb"),
+    ("nba", "NBA"),
+    ("iv", "IV"),
+    ("av", "AV"),
+    ("garp", "GARP"),
+    ("bmt", "BMT"),
 ];
 
-/// Curated conversational 简拼 (initial-letter) priors for everyday chat/slang expressions
-/// whose formal Wiki corpus priors are absent or heavily suppressed behind formal compounds.
-const COLLOQUIAL_JIANPIN: &[(&str, &str, f32)] = &[
-    ("nh", "你好", -7.2),
-    ("hh", "哈哈", -7.0),
-    ("hhh", "哈哈哈", -7.2),
-    ("hhhh", "哈哈哈哈", -7.0),
-    ("hhhhh", "哈哈哈哈哈", -7.4),
-    ("nb", "牛逼", -7.6),
-    ("awsl", "啊我死了", -7.8),
-    ("xswl", "笑死我了", -5.2),
-    ("yyds", "永远的神", -5.8),
-    ("tql", "太强了", -6.2),
-    ("nsdd", "你说得对", -8.0),
-    ("bzd", "不知道", -7.2),
-    ("wsm", "为什么", -7.0),
-    ("zml", "怎么了", -7.8),
-    ("zmy", "怎么样", -7.6),
-    ("mwt", "没问题", -7.8),
-    ("bhys", "不好意思", -7.8),
-    ("xx", "谢谢", -7.5),
-    ("hd", "好的", -7.3),
-    ("dbq", "对不起", -7.8),
-    ("mgx", "没关系", -8.0),
-    ("thl", "太好了", -8.0),
-    ("bkn", "不可能", -8.0),
-    ("cbd", "差不多", -8.0),
-    ("ms", "没事", -7.8),
-    ("wx", "微信", -7.8),
-    ("zfb", "支付宝", -8.0),
-    ("srf", "输入法", -7.8),
-    ("sm", "什么", -6.8),
-    ("dm", "代码", -7.6),
-    ("dn", "电脑", -7.4),
-    ("jj", "解决", -7.6),
+/// Pure conversational jianpin membership list (zero hardcoded float scores);
+/// marks `ef::IS_COLLOQ_ABBR = 1.0` so `NeuralLatticeScorer` learns its exact prior.
+const COLLOQUIAL_JIANPIN: &[(&str, &str)] = &[
+    ("nh", "你好"),
+    ("hh", "哈哈"),
+    ("hhh", "哈哈哈"),
+    ("hhhh", "哈哈哈哈"),
+    ("hhhhh", "哈哈哈哈哈"),
+    ("nb", "牛逼"),
+    ("awsl", "啊我死了"),
+    ("xswl", "笑死我了"),
+    ("yyds", "永远的神"),
+    ("tql", "太强了"),
+    ("nsdd", "你说得对"),
+    ("bzd", "不知道"),
+    ("wsm", "为什么"),
+    ("zml", "怎么了"),
+    ("zmy", "怎么样"),
+    ("mwt", "没问题"),
+    ("bhys", "不好意思"),
+    ("xx", "谢谢"),
+    ("hd", "好的"),
+    ("dbq", "对不起"),
+    ("mgx", "没关系"),
+    ("thl", "太好了"),
+    ("bkn", "不可能"),
+    ("cbd", "差不多"),
+    ("ms", "没事"),
+    ("wx", "微信"),
+    ("zfb", "支付宝"),
+    ("srf", "输入法"),
+    ("sm", "什么"),
+    ("dm", "代码"),
+    ("dn", "电脑"),
+    ("jj", "解决"),
 ];
 
 fn is_english_protected_abbr(s: &str) -> bool {
@@ -186,12 +195,20 @@ const CLI_HEADS: &[&str] = &[
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum SegKind {
-    Chinese,
-    English,
-    Code,
-    Space,
-    RawFallback,
+    Chinese = 0,
+    English = 1,
+    Code = 2,
+    Space = 3,
+    RawFallback = 4,
+}
+
+impl SegKind {
+    #[inline]
+    pub fn as_index(self) -> usize {
+        self as usize
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -228,7 +245,7 @@ pub struct DecodeConfig {
     /// Disabled by default so DMIT preserves exact user-typed casing.
     pub auto_capitalize_english: bool,
     pub max_candidates: usize,
-    /// Interpolation weight for the V2 0%-UNK char-hybrid neural LM (`0.0..=1.0`).
+    /// Retained for API/legacy-V2 compatibility; `DMITMLM3` uses `PathRerankNet` directly.
     pub nn_weight: f32,
 }
 
@@ -244,12 +261,69 @@ impl Default for DecodeConfig {
     }
 }
 
-/// Compact zero-allocation arena node - borrows `&'a str` from `raw_input` or `Lexicon`.
+/// Compact per-segment reference exported by `dump_training_lattice` so PyTorch replays
+/// Stage-1 `EdgeTransitionNet` and Stage-2 `PathRerankNet` bit-for-bit.
+#[derive(Clone, Copy, Debug)]
+pub struct DumpStep {
+    pub edge_idx: u16,
+    pub prev_kind: u8,
+    pub kn_delta: f32,
+}
+
+/// One competing candidate path inside a `LatticeDump`.
+#[derive(Clone, Debug)]
+pub struct LatticeDumpPath {
+    pub text: String,
+    pub is_raw_ascii: bool,
+    pub steps: Vec<DumpStep>,
+    /// `PathFeat[32..48]` (16 path-level & GRU stats scalars).
+    pub tail_feats: [f32; 16],
+}
+
+/// Complete lattice feature dump for a single training query.
+#[derive(Clone, Debug)]
+pub struct LatticeDump {
+    pub unique_edges: Vec<EdgeFeat>,
+    pub paths: Vec<LatticeDumpPath>,
+}
+
+/// Compact structural edit counts accumulated along a multi-syllable Chinese phrase.
+#[derive(Clone, Copy, Default)]
+struct EditCounts {
+    counts: [u8; 9],
+}
+
+impl EditCounts {
+    #[inline]
+    fn with_edit(mut self, edit: SyllableEdit) -> Self {
+        self.counts[edit as usize] = self.counts[edit as usize].saturating_add(1);
+        self
+    }
+
+    #[inline]
+    fn fill_edge_feat(&self, f: &mut EdgeFeat) {
+        f.v[ef::N_EXACT_SYL] = (self.counts[SyllableEdit::Exact as usize] as f32) / 4.0;
+        f.v[ef::N_UMLAUT_ALIAS] = self.counts[SyllableEdit::UmlautAlias as usize] as f32;
+        f.v[ef::N_ROLLOVER_HOT] = self.counts[SyllableEdit::RolloverHot as usize] as f32;
+        f.v[ef::N_ROLLOVER_COLD] = self.counts[SyllableEdit::RolloverCold as usize] as f32;
+        f.v[ef::N_ROLLOVER_CANON] = self.counts[SyllableEdit::RolloverCanon as usize] as f32;
+        f.v[ef::N_DOUBLE_TAP] = self.counts[SyllableEdit::DoubleTap as usize] as f32;
+        f.v[ef::N_VOWEL_DROP] = self.counts[SyllableEdit::VowelDropAbbrev as usize] as f32;
+        f.v[ef::N_FUZZY_RETRO] = self.counts[SyllableEdit::FuzzyRetroflex as usize] as f32;
+        f.v[ef::N_FUZZY_NASAL] = self.counts[SyllableEdit::FuzzyNasal as usize] as f32;
+    }
+}
+
+/// Compact cache-line-friendly arena node borrowing `&'a str` from `raw_input` or `Lexicon`.
 struct LatticeNode<'a> {
     prev: i32,
     score: f32,
-    ngram_score: f32,
-    channel_score: f32,
+    stage1_no_boost: f32,
+    channel_sum: f32,
+    kn_total_lp: f32,
+    kn_delta_sum: f32,
+    kn_delta_step: f32,
+    prev_kind_step: SegKind,
     surface_hash: u64,
     last_tok: u16,
     last_kind: SegKind,
@@ -259,6 +333,7 @@ struct LatticeNode<'a> {
     kind: SegKind,
     token_id: u16,
     text: &'a str,
+    edge_feat_id: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -267,16 +342,19 @@ struct Edge<'a> {
     text: &'a str,
     kind: SegKind,
     token_id: u16,
-    lm_unigram: f32,
-    channel_adj: f32,
+    raw_uni_lp: f32,
+    has_lex_uni: bool,
     had_rollover: bool,
+    feat: EdgeFeat,
 }
 
 struct HypItem {
     cand: Candidate,
-    ngram_score: f32,
-    channel_score: f32,
+    fid: i32,
+    path_feat: PathFeat,
     lm_seq: Vec<u16>,
+    user_boost_total: f32,
+    out_chars_total: usize,
 }
 
 /// Reusable scratch buffers so `expand_chinese_phrases` allocates zero `Vec`s per decode step.
@@ -304,17 +382,26 @@ impl<'a> ExpandScratch<'a> {
 
 pub struct Decoder {
     syllables: SyllableAutomaton,
+    default_scorer: NeuralLatticeScorer,
 }
 
 impl Decoder {
     pub fn new() -> Self {
         Self {
             syllables: SyllableAutomaton::new(),
+            default_scorer: NeuralLatticeScorer::bootstrap_init(),
         }
     }
 
     pub fn syllable_automaton(&self) -> &SyllableAutomaton {
         &self.syllables
+    }
+
+    #[inline]
+    fn active_scorer<'s>(&'s self, microlm: Option<&'s MicroLm>) -> &'s NeuralLatticeScorer {
+        microlm
+            .and_then(|m| m.neural_scorer())
+            .unwrap_or(&self.default_scorer)
     }
 
     /// Segment a continuous pinyin preedit into readable spaced chunks for the popup header
@@ -327,8 +414,6 @@ impl Decoder {
         {
             return raw.to_string();
         }
-        let mut en_pref = Vec::new();
-        lexicon.lookup_english_prefix(raw, 1, &mut en_pref);
         let bytes = raw.as_bytes();
         let n = bytes.len();
         let mut pos = 0usize;
@@ -359,11 +444,12 @@ impl Decoder {
             self.syllables.matches_at(raw, pos, &mut matches);
             let best = matches
                 .iter()
-                .filter(|m| !m.is_abbrev)
-                .max_by(|a, b| {
-                    let sa = (a.end_pos - pos) as f32 + a.penalty * 0.5;
-                    let sb = (b.end_pos - pos) as f32 + b.penalty * 0.5;
-                    sa.total_cmp(&sb)
+                .filter(|m| !m.is_abbrev())
+                .min_by(|a, b| {
+                    a.edit
+                        .structural_rank()
+                        .cmp(&b.edit.structural_rank())
+                        .then_with(|| (b.end_pos - pos).cmp(&(a.end_pos - pos)))
                 })
                 .copied();
             if let Some(m) = best {
@@ -380,8 +466,6 @@ impl Decoder {
 
         if all_valid && parts.len() >= 2 {
             parts.join(" ")
-        } else if !en_pref.is_empty() {
-            raw.to_string()
         } else {
             raw.to_string()
         }
@@ -440,8 +524,83 @@ impl Decoder {
         )
     }
 
+    /// Run the exact production Viterbi Lattice Skeleton + Stage-1 & Stage-2 feature extraction
+    /// and return deduplicated edges + competing paths for discriminative PyTorch training.
     #[allow(clippy::too_many_arguments)]
-    pub fn decode_with_state<'a>(
+    pub fn dump_training_lattice<'a>(
+        &self,
+        raw_input: &'a str,
+        lexicon: &'a Lexicon,
+        microlm: Option<&MicroLm>,
+        last_word_tok: u16,
+        last_committed_kind: SegKind,
+        lm_context_tokens: &[u16],
+        cfg: &DecodeConfig,
+        max_paths: usize,
+    ) -> LatticeDump {
+        let empty_boosts = HashMap::new();
+        let (arena, edge_feat_arena, unique_hyps, _) = self.run_lattice_core(
+            raw_input,
+            lexicon,
+            microlm,
+            last_word_tok,
+            last_committed_kind,
+            lm_context_tokens,
+            &empty_boosts,
+            cfg,
+            max_paths.min(24),
+        );
+
+        let mut unique_edges: Vec<EdgeFeat> = Vec::with_capacity(64);
+        let mut edge_map: HashMap<[u32; NUM_EDGE_FEATS], u16> = HashMap::with_capacity(64);
+        let mut paths = Vec::with_capacity(unique_hyps.len());
+
+        for h in &unique_hyps {
+            let mut steps = Vec::new();
+            let mut cur = h.fid;
+            while cur > 0 {
+                let node = &arena[cur as usize];
+                if node.kind != SegKind::Space {
+                    let ef = &edge_feat_arena[node.edge_feat_id as usize];
+                    let mut key = [0u32; NUM_EDGE_FEATS];
+                    for i in 0..NUM_EDGE_FEATS {
+                        key[i] = ef.v[i].to_bits();
+                    }
+                    let eidx = if let Some(&idx) = edge_map.get(&key) {
+                        idx
+                    } else {
+                        let idx = unique_edges.len() as u16;
+                        unique_edges.push(*ef);
+                        edge_map.insert(key, idx);
+                        idx
+                    };
+                    steps.push(DumpStep {
+                        edge_idx: eidx,
+                        prev_kind: node.prev_kind_step.as_index() as u8,
+                        kn_delta: node.kn_delta_step,
+                    });
+                }
+                cur = node.prev;
+            }
+            steps.reverse();
+            let mut tail_feats = [0.0f32; 16];
+            tail_feats.copy_from_slice(&h.path_feat.v[32..48]);
+            paths.push(LatticeDumpPath {
+                text: h.cand.text.clone(),
+                is_raw_ascii: h.cand.is_raw_ascii,
+                steps,
+                tail_feats,
+            });
+        }
+
+        LatticeDump {
+            unique_edges,
+            paths,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_lattice_core<'a>(
         &self,
         raw_input: &'a str,
         lexicon: &'a Lexicon,
@@ -451,11 +610,8 @@ impl Decoder {
         lm_context_tokens: &[u16],
         user_boosts: &HashMap<String, f32>,
         cfg: &DecodeConfig,
-    ) -> Vec<Candidate> {
-        if raw_input.is_empty() {
-            return Vec::new();
-        }
-
+        rescore_cap_override: usize,
+    ) -> (Vec<LatticeNode<'a>>, Vec<EdgeFeat>, Vec<HypItem>, bool) {
         let input: &'a str = if raw_input.len() > MAX_DECODE_BYTES {
             let mut cut = MAX_DECODE_BYTES;
             while cut > 0 && !raw_input.is_char_boundary(cut) {
@@ -471,20 +627,98 @@ impl Decoder {
         let n = bytes.len();
 
         let looks_like_cli_or_code = self.detect_cli_or_code(input, &lower, lexicon);
+        let scorer = self.active_scorer(microlm);
 
-        // Adaptive beam width: wide (20) on normal clauses for high recall + sub-ms latency, bounded (6) on 200-char streams
-        let beam_width: usize = if n > 80 { 6 } else { 20 };
-        let rescore_cap: usize = if n > 80 { 6 } else { 18 };
+        // O(N) backward tiling DP (`< 1 us`): true at `i` iff `lower[i..n]` can be tiled
+        // cleanly by standard Mandarin syllables, in-lexicon English words, or numeric runs.
+        // Gates OOV inline English bridging so clean Chinese and known mixed CN+EN pay 0 overhead!
+        let mut can_tile = [true; 84];
+        let use_tiling = n <= 80 && !input.contains(' ');
+        if use_tiling {
+            for v in &mut can_tile[..n] {
+                *v = false;
+            }
+            can_tile[n] = true;
+            for i in (0..n).rev() {
+                if !bytes[i].is_ascii_alphabetic() {
+                    let mut end = i + 1;
+                    while end < n && !bytes[end].is_ascii_alphabetic() {
+                        end += 1;
+                    }
+                    if can_tile[end] {
+                        can_tile[i] = true;
+                        continue;
+                    }
+                } else {
+                    let max_syl = (i + 6).min(n);
+                    let mut ok = false;
+                    for end in (i + 1)..=max_syl {
+                        if !bytes[end - 1].is_ascii_alphabetic() {
+                            break;
+                        }
+                        if end == i + 1
+                            && i > 0
+                            && ((lower.as_bytes()[i] == b'o' && lower.as_bytes()[i - 1] == b'o')
+                                || (lower.as_bytes()[i] == b'e'
+                                    && lower.as_bytes()[i - 1] == b'e'))
+                        {
+                            continue;
+                        }
+                        if can_tile[end] && self.syllables.is_standard_syllable(&lower[i..end]) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        let max_en = (i + 16).min(n);
+                        for end in (i + 2)..=max_en {
+                            if !bytes[end - 1].is_ascii_alphanumeric() {
+                                break;
+                            }
+                            let (en_opt, has_longer) =
+                                lexicon.lookup_english_and_has_longer_prefix(&lower[i..end]);
+                            if en_opt.is_some() && can_tile[end] {
+                                ok = true;
+                                break;
+                            }
+                            if !has_longer {
+                                break;
+                            }
+                        }
+                    }
+                    can_tile[i] = ok;
+                }
+            }
+        }
+
+        let beam_width: usize = if n > 80 {
+            6
+        } else if n > 24 {
+            24
+        } else {
+            20
+        };
+        let rescore_cap: usize = if n > 80 {
+            6
+        } else {
+            rescore_cap_override.max(12)
+        };
+
+        let mut edge_feat_arena: Vec<EdgeFeat> = Vec::with_capacity(n * 16 + 16);
+        edge_feat_arena.push(EdgeFeat::default());
 
         let mut arena: Vec<LatticeNode<'a>> = Vec::with_capacity(n * 28 + 16);
-        let start_tok = last_word_tok;
         arena.push(LatticeNode {
             prev: -1,
             score: 0.0,
-            ngram_score: 0.0,
-            channel_score: 0.0,
+            stage1_no_boost: 0.0,
+            channel_sum: 0.0,
+            kn_total_lp: 0.0,
+            kn_delta_sum: 0.0,
+            kn_delta_step: 0.0,
+            prev_kind_step: SegKind::Space,
             surface_hash: 0xcbf29ce484222325u64,
-            last_tok: start_tok,
+            last_tok: last_word_tok,
             last_kind: last_committed_kind,
             had_rollover: false,
             raw_start: 0,
@@ -492,6 +726,7 @@ impl Decoder {
             kind: SegKind::Space,
             token_id: TOK_BOS,
             text: "",
+            edge_feat_id: 0,
         });
 
         let mut beams: Vec<Vec<i32>> = vec![Vec::new(); n + 1];
@@ -517,8 +752,6 @@ impl Decoder {
                         .total_cmp(&arena[a as usize].score)
                 });
                 if n <= 80 {
-                    // O(1) zero-allocation surface-hash deduplication in `beams[pos]` so redundant
-                    // segmentations never crowd out genuine homophones.
                     beam_dedup.clear();
                     let mut kept = Vec::with_capacity(beam_width);
                     for &id in &beams[pos] {
@@ -538,12 +771,19 @@ impl Decoder {
             active_hyps.clear();
             active_hyps.extend_from_slice(&beams[pos]);
 
+            let has_active_cn_pred = active_hyps
+                .iter()
+                .any(|&id| arena[id as usize].last_kind == SegKind::Chinese);
+
             edges_buf.clear();
             self.collect_edges_at(
                 input,
                 &lower,
                 pos,
                 last_committed_kind,
+                has_active_cn_pred,
+                use_tiling,
+                &can_tile,
                 cfg.auto_capitalize_english,
                 lexicon,
                 &mut scratch,
@@ -559,47 +799,65 @@ impl Decoder {
                     0.0
                 };
 
-                // Keep up to `push_limit` (4) top distinct predecessors so homophones survive shared suffixes.
-                let mut top_preds: [(i32, f32, f32, f32, u16, SegKind, bool); 4] =
-                    [(-1, f32::NEG_INFINITY, 0.0, 0.0, 0, SegKind::Space, false); 4];
+                // Stage-1 Neural Edge & Transition MLP evaluated ONCE per edge across all 5 prev_kinds (~40 ns)
+                let (base_scores, kn_scales) = if edge.kind == SegKind::Space {
+                    ([0.0f32; NUM_KINDS], [0.0f32; NUM_KINDS])
+                } else {
+                    scorer.score_edge(&edge.feat)
+                };
+                let edge_feat_id = if edge.kind == SegKind::Space {
+                    0u32
+                } else {
+                    let id = edge_feat_arena.len() as u32;
+                    edge_feat_arena.push(edge.feat);
+                    id
+                };
+
+                // (prev_id, total_score, no_boost_score, channel_sum, kn_total_lp, kn_delta_sum, kn_delta_step, prev_kind_step, next_tok, next_kind, had_roll)
+                let mut top_preds: [(i32, f32, f32, f32, f32, f32, f32, SegKind, u16, SegKind, bool); 4] =
+                    [(
+                        -1,
+                        f32::NEG_INFINITY,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        SegKind::Space,
+                        0,
+                        SegKind::Space,
+                        false,
+                    ); 4];
                 let mut top_len = 0usize;
 
                 for &hyp_id in &active_hyps {
                     let hyp = &arena[hyp_id as usize];
-                    let step_ngram = if edge.kind == SegKind::Space {
-                        0.0
+                    let pk_idx = hyp.last_kind.as_index();
+
+                    let (step_kn_lp, step_kn_delta) = if edge.kind == SegKind::Space {
+                        (0.0, 0.0)
+                    } else if !edge.has_lex_uni {
+                        (edge.feat.v[ef::WORD_UNI_LP] * 10.0, 0.0)
                     } else if is_v2_lex {
-                        lexicon.kn_bigram_log_prob(hyp.last_tok, edge.token_id, edge.lm_unigram)
+                        let kn_lp =
+                            lexicon.kn_bigram_log_prob(hyp.last_tok, edge.token_id, edge.raw_uni_lp);
+                        (kn_lp, kn_lp - edge.raw_uni_lp)
                     } else {
-                        edge.lm_unigram + 1.05 * lexicon.bigram_bonus(hyp.last_tok, edge.token_id)
+                        let bonus = lexicon.bigram_bonus(hyp.last_tok, edge.token_id);
+                        (edge.raw_uni_lp + bonus, bonus)
                     };
 
-                    let cont = if is_v2_lex {
-                        match (hyp.last_kind, edge.kind) {
-                            (SegKind::Chinese, SegKind::Chinese) => 0.10,
-                            (SegKind::English, SegKind::English)
-                            | (SegKind::English, SegKind::Code)
-                            | (SegKind::Code, SegKind::English)
-                            | (SegKind::Code, SegKind::Code) => 1.10,
-                            (SegKind::Chinese, SegKind::English) => -0.10,
-                            (SegKind::English, SegKind::Chinese) => -0.25,
-                            (SegKind::RawFallback, SegKind::Chinese)
-                            | (SegKind::Chinese, SegKind::RawFallback) => -6.5,
-                            _ => 0.0,
-                        }
+                    let step_channel = if edge.kind == SegKind::Space {
+                        0.0
                     } else {
-                        match (hyp.last_kind, edge.kind) {
-                            (SegKind::Chinese, SegKind::Chinese) => 0.35,
-                            (SegKind::English, SegKind::English)
-                            | (SegKind::English, SegKind::Code)
-                            | (SegKind::Code, SegKind::English)
-                            | (SegKind::Code, SegKind::Code) => 1.35,
-                            (SegKind::Chinese, SegKind::English) => -0.15,
-                            (SegKind::English, SegKind::Chinese) => -0.45,
-                            (SegKind::RawFallback, SegKind::Chinese)
-                            | (SegKind::Chinese, SegKind::RawFallback) => -6.5,
-                            _ => 0.0,
-                        }
+                        base_scores[pk_idx]
+                    };
+                    let step_neural = if edge.kind == SegKind::Space {
+                        0.0
+                    } else {
+                        step_channel
+                            + 10.0 * edge.feat.v[ef::WORD_UNI_LP]
+                            + kn_scales[pk_idx] * step_kn_delta
                     };
 
                     let next_tok = if edge.kind == SegKind::Space {
@@ -613,14 +871,21 @@ impl Decoder {
                         edge.kind
                     };
 
-                    let new_ngram = hyp.ngram_score + step_ngram;
-                    let new_chan = hyp.channel_score + edge.channel_adj + cont + u_boost;
-                    let new_score = new_ngram + new_chan;
+                    let new_no_boost = hyp.stage1_no_boost + step_neural;
+                    let new_channel = hyp.channel_sum + step_channel;
+                    let new_score = hyp.score + step_neural + u_boost;
+                    let new_kn_total = hyp.kn_total_lp + step_kn_lp;
+                    let new_kn_delta = hyp.kn_delta_sum + step_kn_delta;
+
                     let cand = (
                         hyp_id,
                         new_score,
-                        new_ngram,
-                        new_chan,
+                        new_no_boost,
+                        new_channel,
+                        new_kn_total,
+                        new_kn_delta,
+                        step_kn_delta,
+                        hyp.last_kind,
                         next_tok,
                         next_kind,
                         hyp.had_rollover || edge.had_rollover,
@@ -639,8 +904,19 @@ impl Decoder {
                     }
                 }
 
-                for &(prev_id, new_score, new_ngram, new_chan, next_tok, next_kind, had_roll) in
-                    &top_preds[..top_len]
+                for &(
+                    prev_id,
+                    new_score,
+                    new_no_boost,
+                    new_channel,
+                    new_kn_total,
+                    new_kn_delta,
+                    step_kn_delta,
+                    prev_kind_step,
+                    next_tok,
+                    next_kind,
+                    had_roll,
+                ) in &top_preds[..top_len]
                 {
                     let target_beam = &mut beams[edge.end_pos];
                     if target_beam.len() >= beam_width * 2 {
@@ -661,8 +937,12 @@ impl Decoder {
                     arena.push(LatticeNode {
                         prev: prev_id,
                         score: new_score,
-                        ngram_score: new_ngram,
-                        channel_score: new_chan,
+                        stage1_no_boost: new_no_boost,
+                        channel_sum: new_channel,
+                        kn_total_lp: new_kn_total,
+                        kn_delta_sum: new_kn_delta,
+                        kn_delta_step: step_kn_delta,
+                        prev_kind_step,
                         surface_hash: next_hash,
                         last_tok: next_tok,
                         last_kind: next_kind,
@@ -672,6 +952,7 @@ impl Decoder {
                         kind: edge.kind,
                         token_id: edge.token_id,
                         text: edge.text,
+                        edge_feat_id,
                     });
                     target_beam.push(new_id);
                 }
@@ -686,38 +967,22 @@ impl Decoder {
         });
         final_ids.truncate(beam_width * 2);
 
-        let mut candidates: Vec<Candidate> = Vec::with_capacity(cfg.max_candidates + 6);
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut seen_norm: HashSet<String> = HashSet::new();
-
-        if looks_like_cli_or_code {
-            let raw_text = raw_input.to_string();
-            let raw_toks = self.tokenize_ascii_words(&lower, lexicon);
-            seen.insert(raw_text.clone());
-            seen_norm.insert(normalize_dedup_key(&raw_text));
-            candidates.push(Candidate {
-                text: raw_text.clone(),
-                score: 1000.0,
-                is_raw_ascii: true,
-                had_rollover: false,
-                tokens: raw_toks,
-                consumed_bytes: raw_input.len(),
-                primary_kind: SegKind::Code,
-                preedit_segmented: raw_text,
-            });
-        }
-
-        // Reconstruct and deduplicate lattice paths BEFORE running Layer-2 Micro-LM rescoring.
         let mut unique_hyps: Vec<HypItem> = Vec::with_capacity(rescore_cap);
         let mut dedup_texts: HashSet<String> = HashSet::with_capacity(rescore_cap * 2);
         let lm_is_char_hybrid = microlm.map(|m| m.is_char_hybrid()).unwrap_or(false);
+        let has_context = if !lm_context_tokens.is_empty() {
+            1.0f32
+        } else {
+            0.0f32
+        };
 
         for fid in final_ids {
             if unique_hyps.len() >= rescore_cap {
                 break;
             }
             let fnode = &arena[fid as usize];
-            let segs = backtrack_segments(&arena, fid);
+            let (segs, mut path_feat, num_segs, num_switches, all_chinese, out_chars_total) =
+                backtrack_segments_and_feats(&arena, &edge_feat_arena, fid);
             let has_raw_fb = segs.iter().any(|s| s.kind == SegKind::RawFallback);
             let has_cn = segs.iter().any(|s| s.kind == SegKind::Chinese);
             if has_raw_fb && has_cn {
@@ -755,6 +1020,18 @@ impl Decoder {
 
             let seg_preedit = format_preedit_from_spans(input, &segs);
 
+            path_feat.v[pf::STAGE1_SCORE] = fnode.channel_sum / 10.0;
+            path_feat.v[pf::KN_TOTAL_LP] = fnode.kn_total_lp / 10.0;
+            path_feat.v[pf::KN_DELTA_SUM] = fnode.kn_delta_sum / 10.0;
+            path_feat.v[pf::NUM_SEGMENTS] = (num_segs as f32) / 4.0;
+            path_feat.v[pf::NUM_KIND_SWITCHES] = (num_switches as f32) / 4.0;
+            path_feat.v[pf::HAS_CONTEXT] = has_context;
+            path_feat.v[pf::IS_SINGLE_SEGMENT] = if num_segs == 1 { 1.0 } else { 0.0 };
+            path_feat.v[pf::ALL_CHINESE] = if all_chinese && num_segs > 0 { 1.0 } else { 0.0 };
+            path_feat.v[pf::ALL_ASCII] = if is_raw { 1.0 } else { 0.0 };
+
+            let user_boost_total = fnode.score - fnode.stage1_no_boost;
+
             unique_hyps.push(HypItem {
                 cand: Candidate {
                     text: formatted,
@@ -766,13 +1043,15 @@ impl Decoder {
                     primary_kind,
                     preedit_segmented: seg_preedit,
                 },
-                ngram_score: fnode.ngram_score,
-                channel_score: fnode.channel_score,
+                fid,
+                path_feat,
                 lm_seq,
+                user_boost_total,
+                out_chars_total,
             });
         }
 
-        // Layer 2: Prefix-Trie AVX2 Self-Normalized GRU Micro-LM rescoring on unique lattice paths
+        // Layer 2: Prefix-Trie AVX2 2-Layer Char+EN GRU stats + Stage-2 `PathRerankNet`
         let use_lm = microlm.is_some() && !looks_like_cli_or_code && n <= 80;
         if use_lm {
             if let Some(lm) = microlm {
@@ -780,33 +1059,44 @@ impl Decoder {
                 let ctx_max = if lm.is_char_hybrid() { 20 } else { 6 };
                 let start = lm_context_tokens.len().saturating_sub(ctx_max);
                 for &t in &lm_context_tokens[start..] {
+                    if lm.is_char_hybrid() && t == TOK_UNK_EN {
+                        continue;
+                    }
                     st0 = lm.step(&st0, t);
                 }
 
                 let max_lm_len = if lm.is_char_hybrid() { 40 } else { 20 };
-                let lm_cap: usize = if lm.is_char_hybrid() {
+                let lm_cap: usize = if rescore_cap_override > 18 {
+                    unique_hyps.len().min(24)
+                } else if lm.is_char_hybrid() {
                     if n > 24 {
-                        8
-                    } else if n > 16 {
-                        10
+                        14
                     } else {
                         12
                     }
                 } else {
                     unique_hyps.len()
                 };
-                let lm_margin: f32 = if n > 24 { 9.0 } else { 11.5 };
+                let lm_margin: f32 = if rescore_cap_override > 18 {
+                    40.0
+                } else if n > 24 {
+                    16.0
+                } else {
+                    14.0
+                };
                 let best_lattice = unique_hyps
                     .iter()
                     .filter(|h| h.lm_seq.as_slice() != [TOK_UNK_EN] && !h.lm_seq.is_empty())
                     .map(|h| h.cand.score)
                     .fold(f32::NEG_INFINITY, f32::max);
-                let mut rescore_indices: Vec<usize> = Vec::with_capacity(lm_cap.min(unique_hyps.len()));
-                let mut seq_batch: Vec<Vec<u16>> = Vec::with_capacity(lm_cap.min(unique_hyps.len()));
-                let mut was_rescored = [false; 24];
+
+                let mut rescore_indices: Vec<usize> =
+                    Vec::with_capacity(lm_cap.min(unique_hyps.len()));
+                let mut seq_batch: Vec<Vec<u16>> =
+                    Vec::with_capacity(lm_cap.min(unique_hyps.len()));
+                let mut was_rescored = [false; 28];
+
                 for (i, h) in unique_hyps.iter().enumerate() {
-                    // Never let an unknown raw ASCII whole-word fallback (`[TOK_UNK_EN]`) dilute
-                    // its length penalty via neural LM rescoring.
                     if h.lm_seq.as_slice() == [TOK_UNK_EN] {
                         continue;
                     }
@@ -824,44 +1114,123 @@ impl Decoder {
                         }
                     }
                 }
+
                 if !seq_batch.is_empty() {
-                    let mut lm_scores = Vec::with_capacity(seq_batch.len());
-                    lm.score_sequences_batch(&st0, &seq_batch, &mut lm_scores);
-                    if lm.is_char_hybrid() {
-                        let nn_w = cfg.nn_weight.clamp(0.0, 1.0);
-                        let ng_w = 1.0 - nn_w;
-                        let mut min_rescored = f32::INFINITY;
-                        for (batch_idx, &hyp_idx) in rescore_indices.iter().enumerate() {
-                            let h = &mut unique_hyps[hyp_idx];
-                            h.cand.score =
-                                h.channel_score + ng_w * h.ngram_score + nn_w * lm_scores[batch_idx];
-                            if h.cand.score < min_rescored {
-                                min_rescored = h.cand.score;
-                            }
+                    let mut lm_stats: Vec<SeqLmStats> = Vec::with_capacity(seq_batch.len());
+                    lm.score_sequences_batch_stats(&st0, &seq_batch, &mut lm_stats);
+
+                    let mut min_rescored = f32::INFINITY;
+                    for (batch_idx, &hyp_idx) in rescore_indices.iter().enumerate() {
+                        let h = &mut unique_hyps[hyp_idx];
+                        let st = lm_stats[batch_idx];
+                        let tl = (st.tok_len as f32).max(1.0);
+                        h.path_feat.v[pf::GRU_SUM] = st.sum_lp / 10.0;
+                        h.path_feat.v[pf::GRU_MEAN] = (st.sum_lp / tl) / 5.0;
+                        h.path_feat.v[pf::GRU_MIN] = st.min_lp / 5.0;
+                        h.path_feat.v[pf::GRU_FIRST] = st.first_lp / 5.0;
+                        h.path_feat.v[pf::GRU_LAST] = st.last_lp / 5.0;
+                        h.path_feat.v[pf::GRU_TOK_LEN] = (st.tok_len as f32) / 8.0;
+                        h.path_feat.v[pf::CHAR_MINUS_TOK] =
+                            ((h.out_chars_total as f32) - (st.tok_len as f32)) / 8.0;
+
+                        if lm.is_char_hybrid() {
+                            h.cand.score = scorer.score_path(&h.path_feat) + h.user_boost_total;
+                        } else {
+                            h.cand.score += 0.28 * st.sum_lp;
                         }
-                        if min_rescored.is_finite() {
-                            for (i, h) in unique_hyps.iter_mut().enumerate() {
-                                if i < was_rescored.len()
-                                    && !was_rescored[i]
-                                    && h.lm_seq.as_slice() != [TOK_UNK_EN]
-                                    && !h.lm_seq.is_empty()
-                                {
+                        if h.cand.score < min_rescored {
+                            min_rescored = h.cand.score;
+                        }
+                    }
+
+                    // Score non-GRU-evaluated raw whole-word / fallback paths consistently via `PathRerankNet`
+                    if lm.is_char_hybrid() && min_rescored.is_finite() {
+                        for (i, h) in unique_hyps.iter_mut().enumerate() {
+                            if i < was_rescored.len() && !was_rescored[i] {
+                                if h.lm_seq.as_slice() == [TOK_UNK_EN] || h.lm_seq.is_empty() {
+                                    h.cand.score =
+                                        scorer.score_path(&h.path_feat) + h.user_boost_total;
+                                } else {
                                     let gap = (best_lattice - h.cand.score).max(0.0);
                                     h.cand.score = h.cand.score.min(min_rescored - 0.5 - 0.1 * gap);
                                 }
                             }
                         }
-                    } else {
-                        for (batch_idx, &hyp_idx) in rescore_indices.iter().enumerate() {
-                            unique_hyps[hyp_idx].cand.score += 0.28 * lm_scores[batch_idx];
-                        }
+                    }
+                } else if lm.is_char_hybrid() {
+                    for h in &mut unique_hyps {
+                        h.cand.score = scorer.score_path(&h.path_feat) + h.user_boost_total;
                     }
                 }
             }
         }
 
+        (arena, edge_feat_arena, unique_hyps, looks_like_cli_or_code)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_with_state<'a>(
+        &self,
+        raw_input: &'a str,
+        lexicon: &'a Lexicon,
+        microlm: Option<&MicroLm>,
+        last_word_tok: u16,
+        last_committed_kind: SegKind,
+        lm_context_tokens: &[u16],
+        user_boosts: &HashMap<String, f32>,
+        cfg: &DecodeConfig,
+    ) -> Vec<Candidate> {
+        if raw_input.is_empty() {
+            return Vec::new();
+        }
+
+        let input: &'a str = if raw_input.len() > MAX_DECODE_BYTES {
+            let mut cut = MAX_DECODE_BYTES;
+            while cut > 0 && !raw_input.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            &raw_input[..cut]
+        } else {
+            raw_input
+        };
+        let lower = input.to_ascii_lowercase();
+        let scorer = self.active_scorer(microlm);
+
+        let (_arena, _edge_feat_arena, mut unique_hyps, looks_like_cli_or_code) = self
+            .run_lattice_core(
+            input,
+            lexicon,
+            microlm,
+            last_word_tok,
+            last_committed_kind,
+            lm_context_tokens,
+            user_boosts,
+            cfg,
+            18,
+        );
+
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(cfg.max_candidates + 6);
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen_norm: HashSet<String> = HashSet::new();
+
+        if looks_like_cli_or_code {
+            let raw_text = raw_input.to_string();
+            let raw_toks = self.tokenize_ascii_words(&lower, lexicon);
+            seen.insert(raw_text.clone());
+            seen_norm.insert(normalize_dedup_key(&raw_text));
+            candidates.push(Candidate {
+                text: raw_text.clone(),
+                score: 1000.0,
+                is_raw_ascii: true,
+                had_rollover: false,
+                tokens: raw_toks,
+                consumed_bytes: raw_input.len(),
+                primary_kind: SegKind::Code,
+                preedit_segmented: raw_text,
+            });
+        }
+
         // Apply full-key user history boosts (`"{lower}\t{text}"`) and inject learned custom phrases
-        // so multi-word user corrections and personal slang rise straight to #1 across restarts.
         if !user_boosts.is_empty() {
             let prefix_k = format!("{lower}\t");
             for h in &mut unique_hyps {
@@ -874,7 +1243,10 @@ impl Decoder {
             }
             for (k, &b) in user_boosts {
                 if let Some(target_txt) = k.strip_prefix(&prefix_k) {
-                    if b > 0.0 && !target_txt.is_empty() && !unique_hyps.iter().any(|h| h.cand.text == target_txt) {
+                    if b > 0.0
+                        && !target_txt.is_empty()
+                        && !unique_hyps.iter().any(|h| h.cand.text == target_txt)
+                    {
                         let is_ascii = target_txt.is_ascii();
                         unique_hyps.push(HypItem {
                             cand: Candidate {
@@ -884,12 +1256,18 @@ impl Decoder {
                                 had_rollover: false,
                                 tokens: Vec::new(),
                                 consumed_bytes: input.len(),
-                                primary_kind: if is_ascii { SegKind::English } else { SegKind::Chinese },
+                                primary_kind: if is_ascii {
+                                    SegKind::English
+                                } else {
+                                    SegKind::Chinese
+                                },
                                 preedit_segmented: raw_input.to_string(),
                             },
-                            ngram_score: -6.0,
-                            channel_score: b,
+                            fid: 0,
+                            path_feat: PathFeat::default(),
                             lm_seq: Vec::new(),
+                            user_boost_total: b,
+                            out_chars_total: target_txt.chars().count(),
                         });
                     }
                 }
@@ -905,12 +1283,16 @@ impl Decoder {
                 .bytes()
                 .all(|b| b.is_ascii_alphabetic() || b == b'\'');
 
-        let has_clean_cn_hyp = unique_hyps
-            .iter()
-            .any(|h| !h.cand.is_raw_ascii && h.cand.primary_kind == SegKind::Chinese);
+        let has_clean_cn_hyp = unique_hyps.iter().any(|h| {
+            !h.cand.is_raw_ascii
+                && h.cand
+                    .text
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        });
 
-        // If typing a non-canonical English prefix like `docume` with no clean Chinese decode,
-        // lead with verbatim `docume` + ranked English prefix completions (`document`, `documents`, ...).
+        // Standalone non-canonical English prefix (`docume`, `progra`, `pyth`) with no clean Chinese decode:
+        // lead with verbatim prefix + ranked English prefix completions.
         if is_single_alpha
             && !has_clean_cn_hyp
             && lower.len() >= 3
@@ -959,8 +1341,6 @@ impl Decoder {
         }
 
         let all_lower_alpha = raw_input.bytes().all(|b| b.is_ascii_lowercase());
-        let is_known_en_or_prefix = lexicon.lookup_english(&lower).is_some()
-            || (lower.len() >= 3 && lexicon.has_common_english_prefix(&lower));
         for (idx, h) in unique_hyps.into_iter().enumerate() {
             let c = h.cand;
             if has_clean_cn_hyp
@@ -968,7 +1348,7 @@ impl Decoder {
                 && !looks_like_cli_or_code
                 && c.is_raw_ascii
                 && c.tokens.as_slice() == [TOK_UNK_EN]
-                && (idx > 0 || (lower.len() >= 4 && !is_known_en_or_prefix))
+                && idx > 0
             {
                 continue;
             }
@@ -981,8 +1361,8 @@ impl Decoder {
             }
         }
 
-        // Rich single-word / full-key alternatives (e.g. `laing` -> `良`, `两`, `亮`, `量`,
-        // `shi` -> 30+ paginated homophones, `nh` -> `你好`/`女孩`/`男孩`, `hhhh` -> `哈哈哈哈`)
+        // Rich single-word / full-key pagination alternatives (`shi` 30+ homophones, `laing`, `nh`)
+        // scored directly by `NeuralLatticeScorer::score_single_word_edge` (zero magic floats!).
         if is_single_alpha && alpha_clean.len() <= 16 && !is_english_contraction(&lower) {
             let mut direct_items: Vec<(LexItem<'_>, f32, bool)> = Vec::new();
             let mut tmp = Vec::new();
@@ -996,27 +1376,38 @@ impl Decoder {
             } else {
                 0
             };
+            let pk_idx = last_committed_kind.as_index();
+
             lexicon.lookup_exact(&alpha_clean, exact_cap, &mut tmp);
             for it in tmp.drain(..) {
                 if min_syls > 1 && (it.syllable_count as usize) < min_syls {
                     continue;
                 }
-                direct_items.push((it, 0.0, false));
+                let ef = self.build_direct_item_feat(&alpha_clean, raw_input, it, None, false, lexicon);
+                let s = scorer.score_single_word_edge(&ef, pk_idx);
+                direct_items.push((it, s, false));
             }
             if !lower.contains('\'') && lexicon.lookup_english(&lower).is_none() {
-                for &(canon, pen) in self.syllables.rollover_fixes(&lower) {
+                for &(canon, edit) in self.syllables.rollover_fixes(&lower) {
                     lexicon.lookup_exact(canon, 8, &mut tmp);
                     for it in tmp.drain(..) {
                         if it.is_chinese() {
-                            direct_items.push((it, pen, true));
+                            let ef = self.build_direct_item_feat(
+                                &alpha_clean,
+                                raw_input,
+                                it,
+                                Some(edit),
+                                false,
+                                lexicon,
+                            );
+                            let s = scorer.score_single_word_edge(&ef, pk_idx);
+                            direct_items.push((it, s, edit.is_transposed_or_typo()));
                         }
                     }
                 }
             }
-            // Also surface rich initial-letter (简拼) candidates when typing a standalone
-            // non-English initial string (e.g. `hhhh -> 哈哈哈哈`, `wsm -> 为什么`, `nh -> 你好/女孩/男孩`).
-            let is_canon_non_empty =
-                self.syllables.is_canonical(&alpha_clean) && !matches!(alpha_clean.as_str(), "hm" | "hng" | "ng");
+            let is_canon_non_empty = self.syllables.is_canonical(&alpha_clean)
+                && !matches!(alpha_clean.as_str(), "hm" | "hng" | "ng");
             if !lower.contains('\'')
                 && alpha_clean.len() >= 2
                 && alpha_clean.len() <= 6
@@ -1025,16 +1416,21 @@ impl Decoder {
                 && lexicon.lookup_english(&alpha_clean).is_none()
                 && !(alpha_clean.len() >= 3 && lexicon.has_common_english_prefix(&alpha_clean))
             {
-                let abbr_pen = match alpha_clean.len() {
-                    2 => -2.4,
-                    3 => -1.8,
-                    _ => -1.2,
-                };
                 lexicon.lookup_abbr(&alpha_clean, 24, &mut tmp);
                 for it in tmp.drain(..) {
-                    direct_items.push((it, abbr_pen, false));
+                    let ef = self.build_direct_item_feat(
+                        &alpha_clean,
+                        raw_input,
+                        it,
+                        None,
+                        true,
+                        lexicon,
+                    );
+                    let s = scorer.score_single_word_edge(&ef, pk_idx);
+                    direct_items.push((it, s, false));
                 }
             }
+
             direct_items.sort_by(|a, b| {
                 let key_a = format!("{lower}\t{}", a.0.word);
                 let key_b = format!("{lower}\t{}", b.0.word);
@@ -1042,11 +1438,10 @@ impl Decoder {
                     + user_boosts.get(a.0.word).copied().unwrap_or(0.0);
                 let boost_b = user_boosts.get(&key_b).copied().unwrap_or(0.0)
                     + user_boosts.get(b.0.word).copied().unwrap_or(0.0);
-                let sa = a.0.log_prob + a.1 + boost_a;
-                let sb = b.0.log_prob + b.1 + boost_b;
-                sb.total_cmp(&sa)
+                (b.1 + boost_b).total_cmp(&(a.1 + boost_a))
             });
-            for (it, pen, rolled) in direct_items {
+
+            for (it, base_s, rolled) in direct_items {
                 if candidates.len() >= cfg.max_candidates + 2 {
                     break;
                 }
@@ -1065,7 +1460,7 @@ impl Decoder {
                         + user_boosts.get(it.word).copied().unwrap_or(0.0);
                     candidates.push(Candidate {
                         text: word_text,
-                        score: it.log_prob + pen + boost,
+                        score: base_s + boost,
                         is_raw_ascii: it.is_english(),
                         had_rollover: rolled,
                         tokens: vec![it.token_id],
@@ -1096,7 +1491,7 @@ impl Decoder {
                         seen_norm.insert(normalize_dedup_key(it.word));
                         candidates.push(Candidate {
                             text: it.word.to_string(),
-                            score: it.log_prob - 1.5,
+                            score: it.log_prob,
                             is_raw_ascii: true,
                             had_rollover: false,
                             tokens: vec![it.token_id],
@@ -1128,6 +1523,55 @@ impl Decoder {
 
         candidates.truncate(cfg.max_candidates.max(1));
         candidates
+    }
+
+    fn build_direct_item_feat(
+        &self,
+        alpha_clean: &str,
+        raw_input: &str,
+        it: LexItem<'_>,
+        rollover_edit: Option<SyllableEdit>,
+        is_jianpin: bool,
+        lexicon: &Lexicon,
+    ) -> EdgeFeat {
+        let mut f = EdgeFeat::default();
+        f.v[ef::SPAN_BYTES] = (alpha_clean.len() as f32) / 8.0;
+        f.v[ef::OUT_CHARS] = (it.word.chars().count() as f32) / 4.0;
+        if it.is_chinese() {
+            let (word_uni_lp, reading_pen) = lexicon.split_polyphone_lp(it.token_id, it.log_prob);
+            f.v[ef::WORD_UNI_LP] = word_uni_lp / 10.0;
+            f.v[ef::READING_LP] = reading_pen / 4.0;
+            f.v[ef::SYL_EXTRA] = (it.syllable_count.saturating_sub(1) as f32) / 4.0;
+            f.v[ef::IS_CN_LEX_WORD] = 1.0;
+            if is_jianpin {
+                f.v[ef::IS_JIANPIN] = 1.0;
+                f.v[ef::JIANPIN_INV_LEN] = 1.0 / (alpha_clean.len().max(1) as f32);
+                if COLLOQUIAL_JIANPIN
+                    .iter()
+                    .any(|&(k, w)| k == alpha_clean && w == it.word)
+                {
+                    f.v[ef::IS_COLLOQ_ABBR] = 1.0;
+                }
+            } else if let Some(ed) = rollover_edit {
+                EditCounts::default().with_edit(ed).fill_edge_feat(&mut f);
+            } else {
+                f.v[ef::N_EXACT_SYL] = (it.syllable_count.max(1) as f32) / 4.0;
+            }
+        } else {
+            f.v[ef::WORD_UNI_LP] = it.log_prob / 10.0;
+            f.v[ef::IS_EN_IN_LEX] = 1.0;
+            if it.is_tech_cli() {
+                f.v[ef::IS_EN_TECH_CLI] = 1.0;
+            }
+            f.v[ef::IS_EN_WHOLE_DELIM] = 1.0;
+            if !self.is_standard_mandarin_pinyin_seq(alpha_clean) {
+                f.v[ef::IS_EN_NON_PINYIN] = 1.0;
+            }
+            if raw_input.bytes().any(|b| b.is_ascii_uppercase()) {
+                f.v[ef::HAS_EXPLICIT_UPPER] = 1.0;
+            }
+        }
+        f
     }
 
     fn detect_cli_or_code(&self, raw: &str, lower: &str, lexicon: &Lexicon) -> bool {
@@ -1204,7 +1648,6 @@ impl Decoder {
         false
     }
 
-    /// Check whether `s` (all lowercase ASCII) can be segmented completely into >= 1 canonical Mandarin syllables.
     fn is_canonical_pinyin_prefix(&self, s: &str) -> bool {
         let n = s.len();
         if n == 0 || n > 48 || !s.bytes().all(|b| b.is_ascii_lowercase()) {
@@ -1226,12 +1669,16 @@ impl Decoder {
         dp[n]
     }
 
-    /// Check whether `s` (all lowercase ASCII) can be segmented completely into >= 1 standard
-    /// Mandarin syllables excluding consonant-only interjections (`m`, `n`, `ng`, `hm`, `hng`)
-    /// so English words like `online` or `main` are never misclassified as Chinese pinyin.
+    /// True if `s` segments completely into >= 1 standard Mandarin syllables excluding
+    /// consonant-only interjections (`m`, `n`, `ng`, `hm`, `hng`).
     fn is_standard_mandarin_pinyin_seq(&self, s: &str) -> bool {
         let n = s.len();
-        if n == 0 || n > 48 || !s.bytes().all(|b| b.is_ascii_lowercase()) {
+        if n == 0
+            || n > 48
+            || !s.bytes().all(|b| b.is_ascii_lowercase())
+            || s.contains("oo")
+            || s.contains("ee")
+        {
             return false;
         }
         let mut dp = [false; 49];
@@ -1242,10 +1689,7 @@ impl Decoder {
             }
             let max_end = (i + 6).min(n);
             for end in (i + 1)..=max_end {
-                let piece = &s[i..end];
-                if self.syllables.is_canonical(piece)
-                    && !matches!(piece, "m" | "n" | "ng" | "hm" | "hng")
-                {
+                if self.syllables.is_standard_syllable(&s[i..end]) {
                     dp[end] = true;
                 }
             }
@@ -1260,7 +1704,103 @@ impl Decoder {
         }
         tmp.clear();
         self.syllables.matches_at(sub, 0, tmp);
-        tmp.iter().any(|m| !m.is_abbrev && m.end_pos == sub.len())
+        tmp.iter().any(|m| !m.is_abbrev() && m.end_pos == sub.len())
+    }
+
+    /// True if `s` (`len <= 12`) can be tiled by 1+ exact, rollover, or double-tap Mandarin
+    /// syllables (plus at most one consonant vowel-drop abbreviation when `allow_one_abbrev`).
+    fn can_tile_pinyin_or_rollover(
+        &self,
+        s: &str,
+        allow_one_abbrev: bool,
+        tmp: &mut Vec<SyllableMatch>,
+    ) -> bool {
+        let n = s.len();
+        if n == 0 || n > 12 {
+            return false;
+        }
+        let mut dp = [[false; 2]; 13];
+        dp[0][0] = true;
+        for i in 0..n {
+            if !dp[i][0] && !dp[i][1] {
+                continue;
+            }
+            tmp.clear();
+            self.syllables.matches_at(s, i, tmp);
+            for m in tmp.iter() {
+                if m.end_pos > n {
+                    continue;
+                }
+                if m.is_abbrev() {
+                    if allow_one_abbrev && dp[i][0] {
+                        dp[m.end_pos][1] = true;
+                    }
+                } else {
+                    if dp[i][0] {
+                        dp[m.end_pos][0] = true;
+                    }
+                    if dp[i][1] {
+                        dp[m.end_pos][1] = true;
+                    }
+                }
+            }
+        }
+        dp[n][0] || dp[n][1]
+    }
+
+    /// True if `lower[pos..end]` inside a noisy Chinese clause is explainable as Mandarin
+    /// rollover, vowel-drop, boundary double-tap (`shii+edu`), or internal 1-char double-tap (`eedu`).
+    fn looks_like_noisy_mandarin_span(
+        &self,
+        lower: &str,
+        pos: usize,
+        end: usize,
+        can_tile: &[bool; 84],
+        tmp: &mut Vec<SyllableMatch>,
+    ) -> bool {
+        let sub = &lower[pos..end];
+        let len = sub.len();
+        if self.can_tile_pinyin_or_rollover(sub, len >= 4, tmp) {
+            return true;
+        }
+        let bytes = lower.as_bytes();
+        if pos > 0
+            && bytes[pos] == bytes[pos - 1]
+            && ((pos + 1 <= lower.len() && can_tile[pos + 1])
+                || (len >= 2 && self.can_tile_pinyin_or_rollover(&sub[1..], len >= 5, tmp)))
+        {
+            return true;
+        }
+        if (3..=11).contains(&len) {
+            let sb = sub.as_bytes();
+            let mut collapsed = [0u8; 11];
+            for k in 0..(len - 1) {
+                if sb[k] == sb[k + 1] {
+                    let clen = len - 1;
+                    collapsed[..=k].copy_from_slice(&sb[..=k]);
+                    collapsed[k + 1..clen].copy_from_slice(&sb[k + 2..]);
+                    if let Ok(cs) = std::str::from_utf8(&collapsed[..clen]) {
+                        if self.can_tile_pinyin_or_rollover(cs, clen >= 4, tmp) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// True if `s` starts with a >= 2-char canonical Mandarin syllable (used to prevent OOV
+    /// inline English spans from gobbling normal Mandarin syllable starts).
+    fn starts_with_noninterjection_syllable(&self, s: &str) -> bool {
+        let max_e = s.len().min(6);
+        for end in 2..=max_e {
+            let p = &s[..end];
+            if self.syllables.is_canonical(p) && !matches!(p, "hm" | "hng" | "ng") {
+                return true;
+            }
+        }
+        false
     }
 
     fn looks_like_mixed_cn_with_digit(&self, lower: &str, lexicon: &Lexicon) -> bool {
@@ -1270,12 +1810,10 @@ impl Decoder {
         let Some(first_dig) = lower.bytes().position(|b| b.is_ascii_digit()) else {
             return false;
         };
-        // Check either direct Chinese pinyin before digit (`you3gebug`, `di1ge`, `wode5g`) or
-        // Chinese pinyin + short 1..=4 char ASCII stem before digit (`yongutf8`, `wodeps5`, `zuozaif18`, `nuojiyan1`).
         if first_dig >= 2 && self.is_canonical_pinyin_prefix(&lower[..first_dig]) {
             return true;
         }
-        for stem_len in 1..=4 {
+        for stem_len in 1..=6 {
             if let Some(stem_start) = first_dig.checked_sub(stem_len) {
                 if stem_start >= 2
                     && lower[stem_start..first_dig]
@@ -1298,8 +1836,6 @@ impl Decoder {
         if first_up < 2 {
             return false;
         }
-        // Handle both PascalCase/ALLCAPS (`wozaiyongGitHub`, `tijiaoyigePR`, `wozaiyongCursor`)
-        // and lowerCamelCase tech names (`wozaiyongiOS`, `wozaiyongmacOS`, `yonggRPC`, `yongiPhone`).
         let mut split_candidates = [first_up, 0, 0, 0];
         let mut n_splits = 1usize;
         for lower_lead in ["i", "mac", "g", "e", "x"] {
@@ -1314,8 +1850,6 @@ impl Decoder {
             if !self.is_canonical_pinyin_prefix(&lower[..sp]) {
                 continue;
             }
-            // Match either a known English/Tech term (`GitHub`, `iOS`, `macOS`, `PR`, `API`, `Rust`)
-            // OR an uppercase/PascalCase tech identifier (`Cursor`, `Vue`, `Ghostty`, `AWS`) starting at `sp`.
             for end in (sp + 2)..=lower.len() {
                 let (en_opt, has_longer) =
                     lexicon.lookup_english_and_has_longer_prefix(&lower[sp..end]);
@@ -1357,6 +1891,9 @@ impl Decoder {
         lower: &str,
         pos: usize,
         last_committed_kind: SegKind,
+        has_active_cn_pred: bool,
+        use_tiling: bool,
+        can_tile: &[bool; 84],
         auto_capitalize_english: bool,
         lexicon: &'a Lexicon,
         scratch: &mut ExpandScratch<'a>,
@@ -1376,20 +1913,27 @@ impl Decoder {
                 text: " ",
                 kind: SegKind::Space,
                 token_id: TOK_BOS,
-                lm_unigram: 0.0,
-                channel_adj: -0.05,
+                raw_uni_lp: 0.0,
+                has_lex_uni: false,
                 had_rollover: false,
+                feat: EdgeFeat::default(),
             });
             return;
         }
 
         // 2. Apostrophe: manual pinyin separator (`xi'an`) when flanked by lowercase letters,
-        // or literal `'` when closing/opening a quoted token (`'hello'`) or contraction!
+        // or literal `'` when closing/opening a quoted token (`'hello'`) or contraction.
         if bytes[pos] == b'\'' {
             let flanked_by_lower = pos > 0
                 && pos + 1 < n
                 && bytes[pos - 1].is_ascii_lowercase()
                 && bytes[pos + 1].is_ascii_lowercase();
+            let mut f = EdgeFeat::default();
+            if !flanked_by_lower {
+                f.v[ef::SPAN_BYTES] = 1.0 / 8.0;
+                f.v[ef::OUT_CHARS] = 1.0 / 4.0;
+                f.v[ef::IS_ALNUM_OR_NUM] = 1.0;
+            }
             out.push(Edge {
                 end_pos: pos + 1,
                 text: if flanked_by_lower { "" } else { "'" },
@@ -1399,14 +1943,15 @@ impl Decoder {
                     SegKind::Code
                 },
                 token_id: TOK_BOS,
-                lm_unigram: 0.0,
-                channel_adj: 0.0,
+                raw_uni_lp: 0.0,
+                has_lex_uni: false,
                 had_rollover: false,
+                feat: f,
             });
             return;
         }
 
-        // 3. Atomic numeric/symbol token (+ optional inline tech/unit suffix like `5g`, `4k`, `3d`, `16gb`, `60hz`)
+        // 3. Atomic numeric/symbol token (+ optional inline tech/unit suffix like `5g`, `4k`, `16gb`)
         if !bytes[pos].is_ascii_alphabetic() {
             let mut end = pos + 1;
             while end < n && bytes[end] != b' ' && !bytes[end].is_ascii_alphabetic() {
@@ -1419,15 +1964,21 @@ impl Decoder {
             } else {
                 TOK_UNK_EN
             };
+            let mut f = EdgeFeat::default();
+            f.v[ef::SPAN_BYTES] = ((end - pos) as f32) / 8.0;
+            f.v[ef::OUT_CHARS] = (slice.len() as f32) / 4.0;
+            f.v[ef::IS_ALNUM_OR_NUM] = 1.0;
             out.push(Edge {
                 end_pos: end,
                 text: slice,
                 kind: SegKind::Code,
                 token_id: tok,
-                lm_unigram: -1.5,
-                channel_adj: 0.0,
+                raw_uni_lp: 0.0,
+                has_lex_uni: false,
                 had_rollover: false,
+                feat: f,
             });
+
             if all_digits && end < n && !raw.contains(' ') {
                 let rest = &lower[end..];
                 for u in [
@@ -1439,14 +1990,20 @@ impl Decoder {
                         let next_is_vowel = u_end < n
                             && matches!(bytes[u_end], b'a' | b'e' | b'i' | b'o' | b'u' | b'v');
                         if !next_is_vowel {
+                            let mut fu = EdgeFeat::default();
+                            fu.v[ef::SPAN_BYTES] = ((u_end - pos) as f32) / 8.0;
+                            fu.v[ef::OUT_CHARS] = ((u_end - pos) as f32) / 4.0;
+                            fu.v[ef::IS_ALNUM_OR_NUM] = 1.0;
+                            fu.v[ef::ALNUM_ALPHA_LEN] = (u.len() as f32) / 4.0;
                             out.push(Edge {
                                 end_pos: u_end,
                                 text: &raw[pos..u_end],
                                 kind: SegKind::Code,
                                 token_id: TOK_NUM,
-                                lm_unigram: -2.5,
-                                channel_adj: -0.4,
+                                raw_uni_lp: 0.0,
+                                has_lex_uni: false,
                                 had_rollover: false,
+                                feat: fu,
                             });
                             break;
                         }
@@ -1456,9 +2013,10 @@ impl Decoder {
             return;
         }
 
-        // 4. Multi-syllable & single-syllable Chinese edges (exact + rollover + double-tap + multi-syl abbrev + fuzzy + tail completion)
+        // 4. Multi-syllable & single-syllable Chinese edges (exact + rollover + double-tap + vowel-drop + fuzzy + tail completion)
         scratch.canon_buf.clear();
         self.expand_chinese_phrases(
+            raw,
             lower,
             pos,
             pos,
@@ -1466,14 +2024,13 @@ impl Decoder {
             0,
             0,
             0,
-            0.0,
+            EditCounts::default(),
             last_committed_kind,
             lexicon,
             scratch,
             out,
         );
 
-        // Find enclosing contiguous alphabetic token bounds for English-prefix / camelCase checks
         let mut tok_start = pos;
         while tok_start > 0 && bytes[tok_start - 1].is_ascii_alphabetic() {
             tok_start -= 1;
@@ -1483,9 +2040,8 @@ impl Decoder {
             word_end += 1;
         }
         let enclosing_token = &lower[tok_start..word_end];
-        // 4b. Initial-letter (简拼 / 首字母串) multi-char Chinese edges + dynamic repeated laughs (`hhhh...`).
-        // Fast consonant-only gate: no Mandarin syllable starts with `i`/`u`/`v`, and real 简拼
-        // (`hhhh`, `wsm`, `bzd`, `awsl`, `zhg`, `wshm`, `srf`, `woxz`) never contains vowels after index 0.
+
+        // 4b. Initial-letter (jianpin) multi-char Chinese edges + dynamic repeated laughs (`hhhh...`)
         let is_coda_at_pos = pos > 0
             && match bytes[pos] {
                 b'n' => matches!(bytes[pos - 1], b'a' | b'e' | b'i' | b'u'),
@@ -1500,12 +2056,12 @@ impl Decoder {
             && !matches!(bytes[pos + 1], b'a' | b'e' | b'i' | b'o' | b'u' | b'v');
         let enclosing_is_en_prefix = if valid_abbr_start && !is_coda_at_pos && n <= 80 {
             is_english_protected_abbr(enclosing_token)
-                || (enclosing_token.len() >= 3 && lexicon.has_common_english_prefix(enclosing_token))
+                || (enclosing_token.len() >= 3
+                    && lexicon.has_common_english_prefix(enclosing_token))
         } else {
             false
         };
         if valid_abbr_start && !is_coda_at_pos && !enclosing_is_en_prefix && n <= 80 {
-            // Dynamic repeated-laugh run (`hh`..`hhhhhhhhhhhh` -> `哈哈`..`哈哈哈哈哈哈哈哈哈哈哈哈`)
             if bytes[pos] == b'h' {
                 let mut h_end = pos;
                 while h_end < n && bytes[h_end] == b'h' && (h_end - pos) < 12 {
@@ -1516,17 +2072,41 @@ impl Decoder {
                     && !(h_end < n
                         && bytes[h_end].is_ascii_lowercase()
                         && matches!(bytes[h_end], b'a' | b'e' | b'i' | b'o' | b'u' | b'v')
-                        && !(run_len >= 3 && h_end + 1 == n && matches!(bytes[h_end], b'a' | b'o' | b'e')))
+                        && !(run_len >= 3
+                            && h_end + 1 == n
+                            && matches!(bytes[h_end], b'a' | b'o' | b'e')))
                 {
                     let laugh_str: &'static str = &LAUGH_12[..run_len * 3];
+                    let mut f = EdgeFeat::default();
+                    f.v[ef::SPAN_BYTES] = (run_len as f32) / 8.0;
+                    f.v[ef::OUT_CHARS] = (run_len as f32) / 4.0;
+                    f.v[ef::SYL_EXTRA] = (run_len.saturating_sub(1) as f32) / 4.0;
+                    f.v[ef::IS_JIANPIN] = 1.0;
+                    f.v[ef::JIANPIN_INV_LEN] = 1.0 / (run_len as f32);
+                    f.v[ef::IS_COLLOQ_ABBR] = 1.0;
+                    // Look up empirical log-prob for `哈哈` / `哈哈哈` if present, else use `TOK_UNK_CN` cleanly
+                    let mut laugh_uni = -6.5 - 0.25 * (run_len as f32);
+                    let mut laugh_tok = TOK_UNK_CN;
+                    if run_len <= 4 {
+                        let key_ha = &"hahahaha"[..run_len * 2];
+                        scratch.lex_tmp.clear();
+                        lexicon.lookup_exact(key_ha, 4, &mut scratch.lex_tmp);
+                        if let Some(it) = scratch.lex_tmp.iter().find(|it| it.word == laugh_str) {
+                            let (u, _) = lexicon.split_polyphone_lp(it.token_id, it.log_prob);
+                            laugh_uni = u;
+                            laugh_tok = it.token_id;
+                        }
+                    }
+                    f.v[ef::WORD_UNI_LP] = laugh_uni / 10.0;
                     out.push(Edge {
                         end_pos: h_end,
                         text: laugh_str,
                         kind: SegKind::Chinese,
-                        token_id: TOK_UNK_CN,
-                        lm_unigram: -6.5 - 0.30 * (run_len as f32),
-                        channel_adj: 1.0,
+                        token_id: laugh_tok,
+                        raw_uni_lp: laugh_uni,
+                        has_lex_uni: laugh_tok != TOK_UNK_CN,
                         had_rollover: false,
+                        feat: f,
                     });
                 }
             }
@@ -1546,9 +2126,6 @@ impl Decoder {
                 {
                     continue;
                 }
-                // Never split a 简拼 immediately before a vowel (protects `sh+ijian`, `zh+e`, `ch+u`),
-                // EXCEPT allowing `<3+ char 简拼> + terminal particle` (`hhha`, `wsma`, `bzda`, `tqla`).
-                // Also never tear `-n` away from trailing `g` in `-ng` codas (`zhon+g`).
                 if end < n && bytes[end].is_ascii_lowercase() {
                     if matches!(bytes[end], b'a' | b'e' | b'i' | b'o' | b'u' | b'v') {
                         let is_terminal_particle = sub.len() >= 3
@@ -1573,62 +2150,80 @@ impl Decoder {
                 if sub.len() >= 3 && lexicon.has_common_english_prefix(sub) {
                     continue;
                 }
-                let abbr_pen = match sub.len() {
-                    2 => -2.4,
-                    3 => -1.8,
-                    _ => -1.2,
-                };
-                // Curated conversational/slang 简拼 priors (`nh->你好`, `bzd->不知道`, `xswl->笑死我了`, `awsl->啊我死了`)
-                // Look up `lexicon.lookup_abbr` first so matched entries keep their real Kneser-Ney `token_id`!
+
                 scratch.lex_tmp.clear();
                 let cap = if sub.len() == 2 { 10 } else { 6 };
                 lexicon.lookup_abbr(sub, cap, &mut scratch.lex_tmp);
 
-                let colloq = COLLOQUIAL_JIANPIN.iter().find(|&&(k, _, _)| k == sub).copied();
+                let colloq_word = COLLOQUIAL_JIANPIN
+                    .iter()
+                    .find(|&&(k, _)| k == sub)
+                    .map(|&(_, w)| w);
+                // Prevent 2-char non-colloquial jianpin from slicing mid-word inside a longer
+                // lowercase token (e.g. `ru + st(石头) + ...` inside `rustzhendebuxing`).
+                if sub.len() == 2 && pos > tok_start && end < word_end && colloq_word.is_none() {
+                    continue;
+                }
                 let mut emitted_colloq = false;
+
                 for &it in &scratch.lex_tmp {
                     let (word_uni_lp, reading_pen) =
                         lexicon.split_polyphone_lp(it.token_id, it.log_prob);
-                    let (lm_uni, ch_adj) = if let Some((_, cw, clp)) = colloq {
-                        if it.word == cw {
-                            emitted_colloq = true;
-                            let prior_lift = (clp - word_uni_lp).max(0.0);
-                            (word_uni_lp.max(clp), abbr_pen + 4.5 + prior_lift)
-                        } else {
-                            (word_uni_lp, abbr_pen + reading_pen)
-                        }
-                    } else {
-                        (word_uni_lp, abbr_pen + reading_pen)
-                    };
+                    let is_colloq = colloq_word == Some(it.word);
+                    if is_colloq {
+                        emitted_colloq = true;
+                    }
+                    let mut f = EdgeFeat::default();
+                    f.v[ef::WORD_UNI_LP] = word_uni_lp / 10.0;
+                    f.v[ef::READING_LP] = reading_pen / 4.0;
+                    f.v[ef::SPAN_BYTES] = (sub.len() as f32) / 8.0;
+                    f.v[ef::OUT_CHARS] = (it.word.chars().count() as f32) / 4.0;
+                    f.v[ef::SYL_EXTRA] = (it.syllable_count.saturating_sub(1) as f32) / 4.0;
+                    f.v[ef::IS_CN_LEX_WORD] = 1.0;
+                    f.v[ef::IS_JIANPIN] = 1.0;
+                    f.v[ef::JIANPIN_INV_LEN] = 1.0 / (sub.len() as f32);
+                    if is_colloq {
+                        f.v[ef::IS_COLLOQ_ABBR] = 1.0;
+                    }
                     out.push(Edge {
                         end_pos: end,
                         text: it.word,
                         kind: SegKind::Chinese,
                         token_id: it.token_id,
-                        lm_unigram: lm_uni,
-                        channel_adj: ch_adj,
+                        raw_uni_lp: word_uni_lp,
+                        has_lex_uni: true,
                         had_rollover: false,
+                        feat: f,
                     });
                 }
-                if let Some((_, cw, clp)) = colloq {
+
+                if let Some(cw) = colloq_word {
                     if !emitted_colloq {
+                        let mut f = EdgeFeat::default();
+                        f.v[ef::WORD_UNI_LP] = -0.78;
+                        f.v[ef::SPAN_BYTES] = (sub.len() as f32) / 8.0;
+                        f.v[ef::OUT_CHARS] = (cw.chars().count() as f32) / 4.0;
+                        f.v[ef::SYL_EXTRA] = (cw.chars().count().saturating_sub(1) as f32) / 4.0;
+                        f.v[ef::IS_JIANPIN] = 1.0;
+                        f.v[ef::JIANPIN_INV_LEN] = 1.0 / (sub.len() as f32);
+                        f.v[ef::IS_COLLOQ_ABBR] = 1.0;
                         out.push(Edge {
                             end_pos: end,
                             text: cw,
                             kind: SegKind::Chinese,
                             token_id: TOK_UNK_CN,
-                            lm_unigram: clp,
-                            channel_adj: abbr_pen + 3.2,
+                            raw_uni_lp: -7.8,
+                            has_lex_uni: false,
                             had_rollover: false,
+                            feat: f,
                         });
                     }
                 }
             }
         }
 
-        // 4c. Cross-word trailing single-onset completion (`jintianxiawuw` -> `今天下午我`)
-        // plus anti-strobing trailing onset fallback (`channel_adj = -5.2`, excluded from char-LM
-        // tail penalty so inline preedit NEVER flashes back to raw ASCII!).
+        // 4c. Cross-word trailing single-onset completion (`jintianxiawuw` -> `今天下午我`, `chidefeil` -> `吃得肥了`)
+        // plus anti-strobing trailing onset stub so inline preedit never flashes back to raw ASCII.
         let is_coda_tail = pos > 0
             && match bytes[pos] {
                 b'n' => matches!(bytes[pos - 1], b'a' | b'e' | b'i' | b'u'),
@@ -1656,38 +2251,55 @@ impl Decoder {
                 for &(py_key, ch_str) in trailing_onset_common_chars(tail) {
                     scratch.lex_tmp.clear();
                     lexicon.lookup_exact(py_key, 8, &mut scratch.lex_tmp);
-                    if let Some(&it) = scratch.lex_tmp.iter().find(|it| it.is_chinese() && it.word == ch_str) {
+                    if let Some(&it) = scratch
+                        .lex_tmp
+                        .iter()
+                        .find(|it| it.is_chinese() && it.word == ch_str)
+                    {
                         let (word_uni_lp, reading_pen) =
                             lexicon.split_polyphone_lp(it.token_id, it.log_prob);
+                        let mut f = EdgeFeat::default();
+                        f.v[ef::WORD_UNI_LP] = word_uni_lp / 10.0;
+                        f.v[ef::READING_LP] = reading_pen / 4.0;
+                        f.v[ef::SPAN_BYTES] = (tail.len() as f32) / 8.0;
+                        f.v[ef::OUT_CHARS] = 1.0 / 4.0;
+                        f.v[ef::IS_CN_LEX_WORD] = 1.0;
+                        f.v[ef::IS_TAIL_SINGLE_ONSET] = 1.0;
                         out.push(Edge {
                             end_pos: n,
                             text: it.word,
                             kind: SegKind::Chinese,
                             token_id: it.token_id,
-                            lm_unigram: word_uni_lp,
-                            channel_adj: -2.45 + reading_pen,
+                            raw_uni_lp: word_uni_lp,
+                            has_lex_uni: true,
                             had_rollover: false,
+                            feat: f,
                         });
                     }
                 }
+                let mut f_stub = EdgeFeat::default();
+                f_stub.v[ef::SPAN_BYTES] = (tail.len() as f32) / 8.0;
+                f_stub.v[ef::OUT_CHARS] = (tail.len() as f32) / 4.0;
+                f_stub.v[ef::IS_RAW_FALLBACK_OR_STUB] = 0.5;
                 out.push(Edge {
                     end_pos: n,
                     text: &raw[pos..n],
                     kind: SegKind::Code,
                     token_id: TOK_UNK_EN,
-                    lm_unigram: 0.0,
-                    channel_adj: -7.2,
+                    raw_uni_lp: 0.0,
+                    has_lex_uni: false,
                     had_rollover: false,
+                    feat: f_stub,
                 });
             }
         }
 
-        // 5. English & Tech/CLI token edges + inline alphanumeric model/spec codes (`c62`, `f18`, `n1`, `snh48`)
+        // 5a. Inline alphanumeric spec/model codes (`c62`, `d51`, `f18`, `amnh6710`, `snh48`, `utf8`)
         if n <= 80
             && !raw.contains(' ')
             && word_end < n
             && bytes[word_end].is_ascii_digit()
-            && (1..=4).contains(&(word_end - pos))
+            && (1..=6).contains(&(word_end - pos))
         {
             let mut dig_end = word_end;
             while dig_end < n && bytes[dig_end].is_ascii_digit() {
@@ -1696,40 +2308,50 @@ impl Decoder {
             if (1..=8).contains(&(dig_end - word_end)) {
                 let alpha_sub = &lower[pos..word_end];
                 let steals_ng = pos > 0 && alpha_sub.starts_with('g') && bytes[pos - 1] == b'n';
-                let has_known_suffix =
-                    (pos..word_end).any(|s| lexicon.lookup_english(&lower[s..dig_end]).is_some());
+                let has_known_suffix = (pos..word_end)
+                    .any(|s| lexicon.lookup_english(&lower[s..dig_end]).is_some());
                 let valid_alpha_code = if alpha_sub.len() == 1 {
                     !matches!(alpha_sub, "a" | "e" | "o")
                 } else {
-                    !(1..=alpha_sub.len()).any(|p| self.syllables.is_canonical(&alpha_sub[..p]))
+                    !self.is_standard_mandarin_pinyin_seq(alpha_sub)
+                        && !(alpha_sub.len() >= 3
+                            && self.starts_with_noninterjection_syllable(alpha_sub)
+                            && self.is_standard_mandarin_pinyin_seq(&alpha_sub[..alpha_sub.len() - 1]))
                 };
                 if !steals_ng && !has_known_suffix && valid_alpha_code {
-                    let (lm_u, ch_a) = if alpha_sub == "n" {
-                        (-9.2, -1.5)
-                    } else {
-                        (-7.8 - 0.9 * (alpha_sub.len() as f32), -0.5)
-                    };
+                    let raw_sub = &raw[pos..dig_end];
+                    let mut f = EdgeFeat::default();
+                    f.v[ef::SPAN_BYTES] = (raw_sub.len() as f32) / 8.0;
+                    f.v[ef::OUT_CHARS] = (raw_sub.len() as f32) / 4.0;
+                    f.v[ef::IS_ALNUM_OR_NUM] = 1.0;
+                    f.v[ef::ALNUM_ALPHA_LEN] = (alpha_sub.len() as f32) / 4.0;
+                    if raw_sub.bytes().any(|b| b.is_ascii_uppercase()) {
+                        f.v[ef::HAS_EXPLICIT_UPPER] = 1.0;
+                    }
                     out.push(Edge {
                         end_pos: dig_end,
-                        text: &raw[pos..dig_end],
+                        text: raw_sub,
                         kind: SegKind::Code,
                         token_id: TOK_NUM,
-                        lm_unigram: lm_u,
-                        channel_adj: ch_a,
+                        raw_uni_lp: 0.0,
+                        has_lex_uni: false,
                         had_rollover: false,
+                        feat: f,
                     });
                 }
             }
         }
 
+        // 5b. In-lexicon English & Tech/CLI token edges (continuous empirical `it.log_prob`, no hardcoded cutoff cliff!)
         let mut alnum_end = pos;
         while alnum_end < n && bytes[alnum_end].is_ascii_alphanumeric() {
             alnum_end += 1;
         }
 
         let max_en_end = (pos + 16).min(alnum_end);
-        let is_v2_lex = lexicon.is_v2();
         let mut matched_known_en_at_pos = false;
+        let mut matched_en_ends_mask: u32 = 0;
+
         for end in (pos + 2)..=max_en_end {
             let sub = &lower[pos..end];
             let (en_opt, has_longer) = lexicon.lookup_english_and_has_longer_prefix(sub);
@@ -1744,28 +2366,16 @@ impl Decoder {
                 let is_canon = self.syllables.is_canonical(sub);
                 let is_inline_acronym = COMMON_INLINE_EN_ACRONYMS.contains(&sub);
                 let steals_ng_coda = pos > 0 && bytes[pos] == b'g' && bytes[pos - 1] == b'n';
+                let is_non_pinyin = !is_canon && !self.is_standard_mandarin_pinyin_seq(sub);
 
-                // Inside unbroken lowercase Chinese streams (`!is_whole_delimited` && `!has_upper`),
-                // allow curated Tech/CLI terms, curated everyday non-pinyin acronyms, and
-                // frequent in-lexicon English words that cannot decompose into Mandarin pinyin
-                // or single-syllable rollovers (`google`, `minecraft`, `online`, `sketch`, `john`).
                 let skip = if !is_whole_delimited && !has_upper {
                     if len <= 2 {
                         !((is_cli && (!is_canon || sub == "ai")) || is_inline_acronym)
                     } else {
-                        let is_safe_general_en = len >= 4
-                            && !is_canon
+                        let is_safe_general_en = len >= 3
+                            && is_non_pinyin
                             && !steals_ng_coda
-                            && !self.is_standard_mandarin_pinyin_seq(sub)
-                            && !self.matches_single_pinyin_or_rollover(sub, &mut scratch.rollover_tmp)
-                            && it.log_prob
-                                >= if len >= 6 {
-                                    -12.5
-                                } else if len == 5 {
-                                    -10.8
-                                } else {
-                                    -9.2
-                                };
+                            && !self.matches_single_pinyin_or_rollover(sub, &mut scratch.rollover_tmp);
                         !((is_cli && !is_canon)
                             || (is_inline_acronym && !steals_ng_coda)
                             || is_safe_general_en)
@@ -1776,6 +2386,9 @@ impl Decoder {
 
                 if !skip {
                     matched_known_en_at_pos = true;
+                    if len < 32 {
+                        matched_en_ends_mask |= 1u32 << len;
+                    }
                     let surface: &'a str = if !auto_capitalize_english
                         || has_upper
                         || (is_whole_delimited && it.word == "HEAD")
@@ -1785,38 +2398,32 @@ impl Decoder {
                         it.word
                     };
 
-                    let mut chan_adj = 0.0f32;
-                    if is_whole_delimited && !is_canon {
-                        chan_adj += 1.6;
-                    } else if !is_whole_delimited {
-                        if sub == "ai" {
-                            // Keep `ai` balanced against `爱`: let Kneser-Ney + Char-Hybrid LM decide!
-                            chan_adj += if is_v2_lex { 0.15 } else { 0.35 };
-                        } else if !is_canon {
-                            if is_v2_lex {
-                                if is_cli {
-                                    chan_adj += if len >= 3 { 0.85 } else { 0.70 };
-                                } else if is_inline_acronym {
-                                    chan_adj += 0.25;
-                                } else {
-                                    chan_adj += -0.25;
-                                }
-                            } else if len >= 3 {
-                                chan_adj += if is_cli { 1.75 } else { 1.35 };
-                            } else if is_cli && len == 2 {
-                                chan_adj += 2.25;
-                            }
-                        }
+                    let mut f = EdgeFeat::default();
+                    f.v[ef::WORD_UNI_LP] = it.log_prob / 10.0;
+                    f.v[ef::SPAN_BYTES] = (len as f32) / 8.0;
+                    f.v[ef::OUT_CHARS] = (len as f32) / 4.0;
+                    f.v[ef::IS_EN_IN_LEX] = 1.0;
+                    if is_cli || is_inline_acronym {
+                        f.v[ef::IS_EN_TECH_CLI] = 1.0;
                     }
-
+                    if is_whole_delimited {
+                        f.v[ef::IS_EN_WHOLE_DELIM] = 1.0;
+                    }
+                    if is_non_pinyin {
+                        f.v[ef::IS_EN_NON_PINYIN] = 1.0;
+                    }
+                    if has_upper {
+                        f.v[ef::HAS_EXPLICIT_UPPER] = 1.0;
+                    }
                     out.push(Edge {
                         end_pos: end,
                         text: surface,
                         kind: SegKind::English,
                         token_id: it.token_id,
-                        lm_unigram: it.log_prob,
-                        channel_adj: chan_adj,
+                        raw_uni_lp: it.log_prob,
+                        has_lex_uni: true,
                         had_rollover: false,
+                        feat: f,
                     });
                 }
             }
@@ -1826,59 +2433,147 @@ impl Decoder {
             }
         }
 
+        // 5c. Curated extra inline English terms missing from `en.dict.yaml`
         if n <= 80 && !(pos > 0 && bytes[pos] == b'g' && bytes[pos - 1] == b'n') {
             let rem_alpha = word_end.saturating_sub(pos);
             let first_b = lower.as_bytes()[pos];
-            if rem_alpha >= 2
-                && matches!(
-                    first_b,
-                    b'a' | b'b'
-                        | b'c'
-                        | b'd'
-                        | b'e'
-                        | b'g'
-                        | b'h'
-                        | b'i'
-                        | b'k'
-                        | b'm'
-                        | b'n'
-                        | b'o'
-                        | b'p'
-                        | b's'
-                        | b'u'
-                        | b'v'
-                        | b'w'
-                        | b'x'
-                )
-            {
-                for &(key, display, lp) in CURATED_EXTRA_INLINE_EN {
+            if rem_alpha >= 2 {
+                for &(key, display) in CURATED_EXTRA_INLINE_EN {
                     if key.as_bytes()[0] != first_b {
                         continue;
                     }
                     let klen = key.len();
-                    if klen <= rem_alpha && &lower[pos..pos + klen] == key {
-                        if lexicon.lookup_english(key).is_none() {
-                            let end = pos + klen;
-                            let raw_sub = &raw[pos..end];
-                            let has_upper = raw_sub.bytes().any(|b| b.is_ascii_uppercase());
-                            let surface: &'a str = if !auto_capitalize_english || has_upper {
-                                raw_sub
-                            } else {
-                                display
-                            };
-                            let ch_adj = if key == "nba" { -0.8 } else { 0.25 };
-                            out.push(Edge {
-                                end_pos: end,
-                                text: surface,
-                                kind: SegKind::English,
-                                token_id: TOK_UNK_EN,
-                                lm_unigram: lp,
-                                channel_adj: ch_adj,
-                                had_rollover: false,
-                            });
-                            matched_known_en_at_pos = true;
+                    if klen <= rem_alpha
+                        && &lower[pos..pos + klen] == key
+                        && lexicon.lookup_english(key).is_none()
+                    {
+                        let end = pos + klen;
+                        let raw_sub = &raw[pos..end];
+                        let has_upper = raw_sub.bytes().any(|b| b.is_ascii_uppercase());
+                        let surface: &'a str = if !auto_capitalize_english || has_upper {
+                            raw_sub
+                        } else {
+                            display
+                        };
+                        let is_whole_delimited = (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric())
+                            && (end == n || !bytes[end].is_ascii_alphanumeric());
+                        let mut f = EdgeFeat::default();
+                        f.v[ef::WORD_UNI_LP] = -0.78;
+                        f.v[ef::SPAN_BYTES] = (klen as f32) / 8.0;
+                        f.v[ef::OUT_CHARS] = (klen as f32) / 4.0;
+                        f.v[ef::IS_EN_IN_LEX] = 1.0;
+                        f.v[ef::IS_EN_TECH_CLI] = 1.0;
+                        if is_whole_delimited {
+                            f.v[ef::IS_EN_WHOLE_DELIM] = 1.0;
+                        }
+                        if !self.is_standard_mandarin_pinyin_seq(key) {
+                            f.v[ef::IS_EN_NON_PINYIN] = 1.0;
+                        }
+                        if has_upper {
+                            f.v[ef::HAS_EXPLICIT_UPPER] = 1.0;
+                        }
+                        out.push(Edge {
+                            end_pos: end,
+                            text: surface,
+                            kind: SegKind::English,
+                            token_id: TOK_UNK_EN,
+                            raw_uni_lp: -7.8,
+                            has_lex_uni: false,
+                            had_rollover: false,
+                            feat: f,
+                        });
+                        matched_known_en_at_pos = true;
+                        if klen < 32 {
+                            matched_en_ends_mask |= 1u32 << klen;
                         }
                     }
+                }
+            }
+        }
+
+        // 5d. General OOV non-pinyin inline English / acronym spans inside Chinese clauses.
+        // Strictly gated on `!can_tile[pos]` (zero overhead and zero beam pollution on 100% of
+        // clean Chinese and known mixed CN+EN streams like `wozaixierustheshader`!) and `pos >= 4`
+        // (protects standalone English prefixes like `docume` from Chinese chimeras).
+        let steals_coda = pos > 0
+            && match bytes[pos] {
+                b'g' => bytes[pos - 1] == b'n',
+                b'n' => matches!(bytes[pos - 1], b'a' | b'e' | b'i' | b'u'),
+                b'r' => bytes[pos - 1] == b'e',
+                _ => false,
+            };
+        if use_tiling
+            && !can_tile[0]
+            && pos >= 4
+            && !can_tile[pos]
+            && !can_tile[pos - 1]
+            && has_active_cn_pred
+            && !steals_coda
+            && word_end > pos + 2
+        {
+            // Never start an OOV island on a >= 2-char standard Mandarin syllable whose remainder
+            // already tiles cleanly (e.g. `he` + `shader` or `de` + `shader`).
+            let starts_clean_cn_bridge = (pos + 2..=(pos + 6).min(word_end)).any(|p2| {
+                self.syllables.is_standard_syllable(&lower[pos..p2]) && can_tile[p2]
+            });
+            if !starts_clean_cn_bridge {
+                let max_oov_end = (pos + 10).min(word_end);
+                let mut emitted_oov = 0usize;
+                for end in (pos + 3)..=max_oov_end {
+                    if emitted_oov >= 3 {
+                        break;
+                    }
+                    let len = end - pos;
+                    if len < 32 && (matched_en_ends_mask & (1u32 << len)) != 0 {
+                        continue;
+                    }
+                    // Require right boundary to reconnect into tileable Chinese/known-EN or token end
+                    if end < word_end
+                        && (!can_tile[end] || (bytes[end] == b'g' && bytes[end - 1] == b'n'))
+                    {
+                        continue;
+                    }
+                    let sub = &lower[pos..end];
+                    if self.is_standard_mandarin_pinyin_seq(sub)
+                        || self.matches_single_pinyin_or_rollover(sub, &mut scratch.rollover_tmp)
+                        || self.looks_like_noisy_mandarin_span(
+                            lower,
+                            pos,
+                            end,
+                            can_tile,
+                            &mut scratch.rollover_tmp,
+                        )
+                    {
+                        continue;
+                    }
+                    // Reject if `sub` splits cleanly as `<>=2-char Mandarin syl> + <known English>`
+                    let splits_cn_plus_en = (2..len.saturating_sub(2).min(6) + 1).any(|sp| {
+                        self.syllables.is_standard_syllable(&sub[..sp])
+                            && lexicon.lookup_english(&sub[sp..]).is_some()
+                    });
+                    if splits_cn_plus_en {
+                        continue;
+                    }
+                    let raw_sub = &raw[pos..end];
+                    let mut f = EdgeFeat::default();
+                    f.v[ef::SPAN_BYTES] = (len as f32) / 8.0;
+                    f.v[ef::OUT_CHARS] = (len as f32) / 4.0;
+                    f.v[ef::IS_EN_NON_PINYIN] = 1.0;
+                    f.v[ef::IS_OOV_INLINE_EN] = 1.0;
+                    if raw_sub.bytes().any(|b| b.is_ascii_uppercase()) {
+                        f.v[ef::HAS_EXPLICIT_UPPER] = 1.0;
+                    }
+                    out.push(Edge {
+                        end_pos: end,
+                        text: raw_sub,
+                        kind: SegKind::English,
+                        token_id: TOK_UNK_EN,
+                        raw_uni_lp: 0.0,
+                        has_lex_uni: false,
+                        had_rollover: false,
+                        feat: f,
+                    });
+                    emitted_oov += 1;
                 }
             }
         }
@@ -1892,58 +2587,84 @@ impl Decoder {
                 && bytes[pos - 1].is_ascii_lowercase();
             if is_whole {
                 let raw_w = &raw[pos..word_end];
-                let len = raw_w.len() as f32;
+                let len = raw_w.len();
                 let has_upper = raw_w.bytes().any(|b| b.is_ascii_uppercase());
-                let is_mixed_cn_cap =
-                    has_upper && self.looks_like_mixed_cn_with_cap_tech(raw_w, &lower[pos..word_end], lexicon);
-                let is_en_pref = raw_w.len() >= 3 && lexicon.has_common_english_prefix(&lower[pos..word_end]);
-                let penalty = if has_upper && !is_mixed_cn_cap {
-                    -2.5 - 0.8 * len
-                } else if is_en_pref {
-                    -3.5 - 2.6 * len
-                } else {
-                    -8.0 - 3.2 * len
-                };
+                let word_sub = &lower[pos..word_end];
+                let is_mixed_cn_cap = has_upper
+                    && self.looks_like_mixed_cn_with_cap_tech(raw_w, word_sub, lexicon);
+                let is_en_pref = len >= 4
+                    && !self.syllables.is_canonical(word_sub)
+                    && lexicon.has_common_english_prefix(word_sub);
+                let mut f = EdgeFeat::default();
+                f.v[ef::SPAN_BYTES] = (len as f32) / 8.0;
+                f.v[ef::OUT_CHARS] = (len as f32) / 4.0;
+                f.v[ef::IS_EN_WHOLE_DELIM] = 1.0;
+                f.v[ef::IS_OOV_WHOLE_ASCII] = 1.0;
+                if !self.is_standard_mandarin_pinyin_seq(word_sub) {
+                    f.v[ef::IS_EN_NON_PINYIN] = 1.0;
+                }
+                if has_upper && !is_mixed_cn_cap {
+                    f.v[ef::HAS_EXPLICIT_UPPER] = 1.0;
+                }
+                if is_en_pref {
+                    f.v[ef::HAS_EN_PREFIX] = 1.0;
+                }
                 out.push(Edge {
                     end_pos: word_end,
                     text: raw_w,
                     kind: SegKind::English,
                     token_id: TOK_UNK_EN,
-                    lm_unigram: 0.0,
-                    channel_adj: penalty,
+                    raw_uni_lp: 0.0,
+                    has_lex_uni: false,
                     had_rollover: false,
+                    feat: f,
                 });
             } else if is_camel_start && !matched_known_en_at_pos && word_end - pos <= 12 {
-                // Unknown capitalized tech word at tail (`wozaiyongCursor`, `wozaiyongVue`, `wozaiyongGhostty`)
                 let slice = &raw[pos..word_end];
+                let len = slice.len();
+                let mut f = EdgeFeat::default();
+                f.v[ef::SPAN_BYTES] = (len as f32) / 8.0;
+                f.v[ef::OUT_CHARS] = (len as f32) / 4.0;
+                f.v[ef::IS_OOV_INLINE_EN] = 1.0;
+                f.v[ef::HAS_EXPLICIT_UPPER] = 1.0;
+                if !self.is_standard_mandarin_pinyin_seq(&lower[pos..word_end]) {
+                    f.v[ef::IS_EN_NON_PINYIN] = 1.0;
+                }
                 out.push(Edge {
                     end_pos: word_end,
                     text: slice,
                     kind: SegKind::English,
                     token_id: TOK_UNK_EN,
-                    lm_unigram: -9.5,
-                    channel_adj: -0.5,
+                    raw_uni_lp: 0.0,
+                    has_lex_uni: false,
                     had_rollover: false,
+                    feat: f,
                 });
             }
         }
 
         // 7. Guaranteed single-char fallback so DAG never stalls on gibberish
         let char_len = raw[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        let mut f_fb = EdgeFeat::default();
+        f_fb.v[ef::SPAN_BYTES] = (char_len as f32) / 8.0;
+        f_fb.v[ef::OUT_CHARS] = 1.0 / 4.0;
+        f_fb.v[ef::IS_RAW_FALLBACK_OR_STUB] = 1.0;
         out.push(Edge {
             end_pos: pos + char_len,
             text: &raw[pos..pos + char_len],
             kind: SegKind::RawFallback,
             token_id: TOK_UNK_EN,
-            lm_unigram: 0.0,
-            channel_adj: -14.5,
+            raw_uni_lp: 0.0,
+            has_lex_uni: false,
             had_rollover: false,
+            feat: f_fb,
         });
     }
 
     #[allow(clippy::too_many_arguments)]
     fn expand_chinese_phrases<'a>(
         &self,
+        raw: &str,
         lower: &str,
         phrase_start: usize,
         pos: usize,
@@ -1951,13 +2672,14 @@ impl Decoder {
         rollovers_used: usize,
         abbrevs_used: usize,
         fuzzies_used: usize,
-        accum_penalty: f32,
+        edits: EditCounts,
         last_committed_kind: SegKind,
         lexicon: &'a Lexicon,
         scratch: &mut ExpandScratch<'a>,
         out: &mut Vec<Edge<'a>>,
     ) {
-        if depth >= MAX_PHRASE_SYLS || pos >= lower.len() {
+        if depth >= MAX_PHRASE_SYLS || pos >= lower.len() || raw.as_bytes()[pos].is_ascii_uppercase()
+        {
             return;
         }
 
@@ -1968,16 +2690,12 @@ impl Decoder {
             return;
         }
 
-        // Always rank exact canonical syllables ahead of rollover/bounce/abbrev/fuzzy variants so
-        // real exact syllables are never evicted by `branch_cap`.
+        // Pure structural ordering (Exact first, then structural edit class, then longer byte span)
         scratch.matches[depth].sort_by(|a, b| {
-            let exact_a = !a.is_transposed && !a.is_abbrev && !a.is_fuzzy;
-            let exact_b = !b.is_transposed && !b.is_abbrev && !b.is_fuzzy;
-            exact_b.cmp(&exact_a).then_with(|| {
-                let sa = (a.end_pos - pos) as f32 * 0.45 + a.penalty;
-                let sb = (b.end_pos - pos) as f32 * 0.45 + b.penalty;
-                sb.total_cmp(&sa)
-            })
+            a.edit
+                .structural_rank()
+                .cmp(&b.edit.structural_rank())
+                .then_with(|| (b.end_pos - pos).cmp(&(a.end_pos - pos)))
         });
         let branch_cap = if depth == 0 { 10 } else { 6 }.min(match_count);
         let prev_len = scratch.canon_buf.len();
@@ -1985,12 +2703,18 @@ impl Decoder {
 
         for idx in 0..branch_cap {
             let m = scratch.matches[depth][idx];
-            if fuzzies_used > 0 && (m.is_transposed || m.is_abbrev) {
+            if raw.as_bytes()[pos..m.end_pos]
+                .iter()
+                .any(|b| b.is_ascii_uppercase())
+            {
+                continue;
+            }
+            if fuzzies_used > 0 && (m.is_transposed() || m.is_abbrev()) {
                 continue;
             }
             // Never treat an exact curated Tech/CLI English token (`main`, `clang`, `align`, `train`)
             // OR any standalone exact English word (`pain`, `luna`, `tuna`, `tina`) as a rollover typo.
-            if m.is_transposed && !m.is_abbrev {
+            if m.is_transposed() && !m.is_abbrev() {
                 let raw_slice = &lower[pos..m.end_pos];
                 if let Some(en) = lexicon.lookup_english(raw_slice) {
                     let is_standalone = pos == 0 && m.end_pos == total_n;
@@ -1999,15 +2723,15 @@ impl Decoder {
                     }
                 }
             }
-            let next_roll = rollovers_used + usize::from(m.is_transposed);
-            let next_abbrev = abbrevs_used + usize::from(m.is_abbrev);
+            let next_roll = rollovers_used + usize::from(m.is_transposed());
+            let next_abbrev = abbrevs_used + usize::from(m.is_abbrev());
             if next_roll > 2
                 || next_abbrev > 1
-                || (depth == 0 && m.is_transposed && !m.is_abbrev && m.end_pos - pos < 3)
+                || (depth == 0 && m.is_transposed() && !m.is_abbrev() && m.end_pos - pos < 3)
             {
                 continue;
             }
-            let next_pen = accum_penalty + m.penalty;
+            let next_edits = edits.with_edit(m.edit);
             scratch.canon_buf.truncate(prev_len);
             scratch.canon_buf.push_str(m.canonical);
 
@@ -2024,43 +2748,44 @@ impl Decoder {
                 &mut scratch.lex_tmp,
             );
 
-            // Single-consonant dropped-vowel expansions are strictly restricted to
-            // genuine multi-syllable dictionary words (new_depth >= 2).
             let enforce_syl_count = lower.contains('\'');
-            if !(new_depth == 1 && next_abbrev > 0) && !(new_depth == 1 && fuzzies_used > 0) {
+            let allow_single_fuzzy = new_depth == 1 && fuzzies_used > 0;
+            if !(new_depth == 1 && next_abbrev > 0) {
                 for &it in &scratch.lex_tmp {
                     if !it.is_chinese()
                         || (enforce_syl_count && (it.syllable_count as usize) != new_depth)
                     {
                         continue;
                     }
-                    let rollover_phrase_adj = if next_roll > 0 && new_depth >= 2 {
-                        0.55
-                    } else {
-                        0.0
-                    };
-                    let phrase_cohesion = if fuzzies_used == 0 && new_depth >= 2 {
-                        0.45 * ((it.syllable_count.saturating_sub(1)) as f32)
-                    } else {
-                        0.0
-                    };
                     let (word_uni_lp, reading_pen) =
                         lexicon.split_polyphone_lp(it.token_id, it.log_prob);
+                    // Restrict single-char fuzzy pinyin strictly to ultra-high-frequency words (`在`, `是`, `这`, `上`, `真`)
+                    if allow_single_fuzzy && word_uni_lp < -6.4 {
+                        continue;
+                    }
+                    let mut f = EdgeFeat::default();
+                    f.v[ef::WORD_UNI_LP] = word_uni_lp / 10.0;
+                    f.v[ef::READING_LP] = reading_pen / 4.0;
+                    f.v[ef::SPAN_BYTES] = ((m.end_pos - phrase_start) as f32) / 8.0;
+                    f.v[ef::OUT_CHARS] = (it.word.chars().count() as f32) / 4.0;
+                    f.v[ef::SYL_EXTRA] = (it.syllable_count.saturating_sub(1) as f32) / 4.0;
+                    f.v[ef::IS_CN_LEX_WORD] = 1.0;
+                    next_edits.fill_edge_feat(&mut f);
+
                     out.push(Edge {
                         end_pos: m.end_pos,
                         text: it.word,
                         kind: SegKind::Chinese,
                         token_id: it.token_id,
-                        lm_unigram: word_uni_lp,
-                        channel_adj: next_pen + rollover_phrase_adj + phrase_cohesion + reading_pen,
+                        raw_uni_lp: word_uni_lp,
+                        has_lex_uni: true,
                         had_rollover: next_roll > 0 || fuzzies_used > 0,
+                        feat: f,
                     });
                 }
             }
 
-            // Trailing incomplete syllable prefix completion at the active right edge of input
-            // (e.g. `woxianz` -> `我现在`, `woxianza` -> `我现在`, `xianz` -> `现在`, `wom` -> `我们`,
-            // `shenm` -> `什么`, `bush` -> `不是`, `shuruf` -> `输入法`, `kene` -> `可能`, `rugu` -> `如果`).
+            // Right-edge incomplete syllable prefix completion (`woxianz -> 我现在`, `mem -> 么么`, `shenm -> 什么`)
             if total_n <= 80
                 && !enforce_syl_count
                 && new_depth >= 1
@@ -2072,13 +2797,13 @@ impl Decoder {
                 && m.end_pos < total_n
                 && total_n - m.end_pos <= 5
                 && has_longer
-                && lower[m.end_pos..]
-                    .bytes()
+                && raw.as_bytes()[m.end_pos..]
+                    .iter()
                     .all(|b| b.is_ascii_lowercase())
             {
                 let tail = &lower[m.end_pos..];
                 let tail_is_canon = self.syllables.is_canonical(tail);
-                if !(tail.len() >= 3 && tail_is_canon) {
+                if !(tail.len() >= 3 && tail_is_canon) && !(tail_is_canon && next_roll > 0) {
                     scratch.tail_buf.clear();
                     scratch.tail_buf.push_str(&scratch.canon_buf);
                     scratch.tail_buf.push_str(tail);
@@ -2091,7 +2816,6 @@ impl Decoder {
                         &mut scratch.tail_tmp,
                     );
                     if !scratch.tail_tmp.is_empty() {
-                        let tail_pen = if tail_is_canon { -1.85 } else { -0.95 };
                         let standalone_en_conflict = phrase_start == 0
                             && last_committed_kind != SegKind::Chinese
                             && (lexicon
@@ -2105,31 +2829,102 @@ impl Decoder {
                             if standalone_en_conflict && word_uni_lp < -9.2 {
                                 continue;
                             }
-                            let tail_cohesion =
-                                0.45 * ((it.syllable_count.saturating_sub(1)) as f32);
+                            let mut f = EdgeFeat::default();
+                            f.v[ef::WORD_UNI_LP] = word_uni_lp / 10.0;
+                            f.v[ef::READING_LP] = reading_pen / 4.0;
+                            f.v[ef::SPAN_BYTES] = ((total_n - phrase_start) as f32) / 8.0;
+                            f.v[ef::OUT_CHARS] = (it.word.chars().count() as f32) / 4.0;
+                            f.v[ef::SYL_EXTRA] =
+                                (it.syllable_count.saturating_sub(1) as f32) / 4.0;
+                            f.v[ef::IS_CN_LEX_WORD] = 1.0;
+                            next_edits.fill_edge_feat(&mut f);
+                            if tail_is_canon {
+                                f.v[ef::IS_TAIL_PREFIX_CANON] = 1.0;
+                            } else {
+                                f.v[ef::IS_TAIL_PREFIX_NONCANON] = 1.0;
+                            }
                             out.push(Edge {
                                 end_pos: total_n,
                                 text: it.word,
                                 kind: SegKind::Chinese,
                                 token_id: it.token_id,
-                                lm_unigram: word_uni_lp,
-                                channel_adj: next_pen + tail_pen + tail_cohesion + reading_pen,
+                                raw_uni_lp: word_uni_lp,
+                                has_lex_uni: true,
                                 had_rollover: next_roll > 0,
+                                feat: f,
                             });
                         }
                     }
                 }
             }
 
+            // Right-edge mixed `<1..2 exact syllables> + <2..3 consonant initials>` lexicon lookup
+            // (`woxz -> 我现在`, `buzd -> 不知道`, `weism -> 为什么`, `zhegesrf -> 这个输入法`)
+            if total_n <= 40
+                && !enforce_syl_count
+                && (1..=2).contains(&new_depth)
+                && next_roll == 0
+                && next_abbrev == 0
+                && fuzzies_used == 0
+                && m.end_pos < total_n
+                && (2..=3).contains(&(total_n - m.end_pos))
+                && has_longer
+                && !(phrase_start == 0
+                    && (is_english_protected_abbr(lower)
+                        || lexicon.lookup_english(lower).is_some()
+                        || (total_n >= 4 && lexicon.has_common_english_prefix(lower))))
+            {
+                let tail = &lower[m.end_pos..];
+                let raw_tail = &raw.as_bytes()[m.end_pos..];
+                let all_consonants = raw_tail.iter().all(|&b| {
+                    b.is_ascii_lowercase() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v')
+                });
+                if all_consonants && !self.syllables.is_canonical(tail) {
+                    lexicon.lookup_chinese_mixed_jianpin_tail(
+                        &scratch.canon_buf,
+                        new_depth as u8,
+                        tail,
+                        &self.syllables,
+                        6,
+                        &mut scratch.tail_tmp,
+                    );
+                    for &it in &scratch.tail_tmp {
+                        let (word_uni_lp, reading_pen) =
+                            lexicon.split_polyphone_lp(it.token_id, it.log_prob);
+                        let mut f = EdgeFeat::default();
+                        f.v[ef::WORD_UNI_LP] = word_uni_lp / 10.0;
+                        f.v[ef::READING_LP] = reading_pen / 4.0;
+                        f.v[ef::SPAN_BYTES] = ((total_n - phrase_start) as f32) / 8.0;
+                        f.v[ef::OUT_CHARS] = (it.word.chars().count() as f32) / 4.0;
+                        f.v[ef::SYL_EXTRA] =
+                            (it.syllable_count.saturating_sub(1) as f32) / 4.0;
+                        f.v[ef::IS_CN_LEX_WORD] = 1.0;
+                        next_edits.fill_edge_feat(&mut f);
+                        f.v[ef::IS_JIANPIN] = 1.0;
+                        f.v[ef::JIANPIN_INV_LEN] = 1.0 / (tail.len() as f32);
+                        out.push(Edge {
+                            end_pos: total_n,
+                            text: it.word,
+                            kind: SegKind::Chinese,
+                            token_id: it.token_id,
+                            raw_uni_lp: word_uni_lp,
+                            has_lex_uni: true,
+                            had_rollover: false,
+                            feat: f,
+                        });
+                    }
+                }
+            }
+
             let max_d = if fuzzies_used > 0 { 3 } else { MAX_PHRASE_SYLS };
             if new_depth < max_d && has_longer {
-                // Step cleanly across explicit apostrophe pinyin separators (`xi'an -> 西安`, `tian'an'men -> 天安门`)
                 let next_pos = if m.end_pos < total_n && lower.as_bytes()[m.end_pos] == b'\'' {
                     m.end_pos + 1
                 } else {
                     m.end_pos
                 };
                 self.expand_chinese_phrases(
+                    raw,
                     lower,
                     phrase_start,
                     next_pos,
@@ -2137,7 +2932,7 @@ impl Decoder {
                     next_roll,
                     next_abbrev,
                     fuzzies_used,
-                    next_pen,
+                    next_edits,
                     last_committed_kind,
                     lexicon,
                     scratch,
@@ -2145,19 +2940,19 @@ impl Decoder {
                 );
             }
 
-            // Targeted sub-millisecond Mandarin fuzzy pinyin (`surufa -> 输入法`, `zege -> 这个`, `senme -> 什么`):
-            // at most 1 fuzzy syllable inside 2..=3 syllable dictionary words on interactive inputs (`n <= 36`).
-            if total_n <= 36
-                && (total_n <= 20 || idx < 4)
+            // Tight sub-millisecond Mandarin fuzzy pinyin (`total_n <= 76`, top single-char
+            // grammatical words `word_uni_lp >= -6.4`, plus 2..3-syllable dictionary words)
+            if total_n <= 76
+                && (total_n <= 24 || idx < 4)
                 && !enforce_syl_count
                 && fuzzies_used == 0
                 && next_roll == 0
                 && next_abbrev == 0
-                && !m.is_transposed
-                && !m.is_abbrev
+                && m.is_exact()
                 && depth <= 1
             {
-                for &(f_canon, f_pen) in self.syllables.fuzzy_fixes(m.canonical) {
+                for &(f_canon, f_edit) in self.syllables.fuzzy_fixes(m.canonical) {
+                    let f_edits = edits.with_edit(f_edit);
                     scratch.canon_buf.truncate(prev_len);
                     scratch.canon_buf.push_str(f_canon);
                     scratch.lex_tmp.clear();
@@ -2166,26 +2961,37 @@ impl Decoder {
                         6,
                         &mut scratch.lex_tmp,
                     );
-                    if new_depth >= 2 {
-                        for &it in &scratch.lex_tmp {
-                            if !it.is_chinese() {
-                                continue;
-                            }
-                            let (word_uni_lp, reading_pen) =
-                                lexicon.split_polyphone_lp(it.token_id, it.log_prob);
-                            out.push(Edge {
-                                end_pos: m.end_pos,
-                                text: it.word,
-                                kind: SegKind::Chinese,
-                                token_id: it.token_id,
-                                lm_unigram: word_uni_lp,
-                                channel_adj: accum_penalty + f_pen + reading_pen,
-                                had_rollover: true,
-                            });
+                    for &it in &scratch.lex_tmp {
+                        if !it.is_chinese() {
+                            continue;
                         }
+                        let (word_uni_lp, reading_pen) =
+                            lexicon.split_polyphone_lp(it.token_id, it.log_prob);
+                        if new_depth == 1 && word_uni_lp < -6.4 {
+                            continue;
+                        }
+                        let mut f = EdgeFeat::default();
+                        f.v[ef::WORD_UNI_LP] = word_uni_lp / 10.0;
+                        f.v[ef::READING_LP] = reading_pen / 4.0;
+                        f.v[ef::SPAN_BYTES] = ((m.end_pos - phrase_start) as f32) / 8.0;
+                        f.v[ef::OUT_CHARS] = (it.word.chars().count() as f32) / 4.0;
+                        f.v[ef::SYL_EXTRA] = (it.syllable_count.saturating_sub(1) as f32) / 4.0;
+                        f.v[ef::IS_CN_LEX_WORD] = 1.0;
+                        f_edits.fill_edge_feat(&mut f);
+                        out.push(Edge {
+                            end_pos: m.end_pos,
+                            text: it.word,
+                            kind: SegKind::Chinese,
+                            token_id: it.token_id,
+                            raw_uni_lp: word_uni_lp,
+                            has_lex_uni: true,
+                            had_rollover: true,
+                            feat: f,
+                        });
                     }
                     if new_depth < 3 && f_has_longer && m.end_pos < total_n {
                         self.expand_chinese_phrases(
+                            raw,
                             lower,
                             phrase_start,
                             m.end_pos,
@@ -2193,7 +2999,7 @@ impl Decoder {
                             0,
                             0,
                             1,
-                            accum_penalty + f_pen,
+                            f_edits,
                             last_committed_kind,
                             lexicon,
                             scratch,
@@ -2225,8 +3031,6 @@ fn encode_segments_for_char_lm(lm: &MicroLm, segs: &[DecodedSegment], out: &mut 
                 }
             }
             SegKind::English | SegKind::Code | SegKind::RawFallback => {
-                // Skip trailing 1-2 char incomplete pinyin onset fallback (`4c`) so Micro-LM
-                // scores the clean Chinese prefix instead of penalizing an unfinished consonant.
                 if has_cn
                     && idx + 1 == segs.len()
                     && seg.kind == SegKind::Code
@@ -2284,10 +3088,30 @@ fn normalize_dedup_key(s: &str) -> String {
     out
 }
 
-fn backtrack_segments<'a>(arena: &[LatticeNode<'a>], mut cur: i32) -> Vec<DecodedSegment> {
+fn backtrack_segments_and_feats<'a>(
+    arena: &[LatticeNode<'a>],
+    edge_feat_arena: &[EdgeFeat],
+    mut cur: i32,
+) -> (Vec<DecodedSegment>, PathFeat, usize, usize, bool, usize) {
     let mut segs = Vec::new();
+    let mut path_feat = PathFeat::default();
+    let mut num_segs = 0usize;
+    let mut all_chinese = true;
+    let mut out_chars_total = 0usize;
+
     while cur > 0 {
         let node = &arena[cur as usize];
+        if node.kind != SegKind::Space {
+            let ef = &edge_feat_arena[node.edge_feat_id as usize];
+            for i in 0..NUM_EDGE_FEATS {
+                path_feat.v[i] += ef.v[i];
+            }
+            num_segs += 1;
+            if node.kind != SegKind::Chinese {
+                all_chinese = false;
+            }
+            out_chars_total += node.text.chars().count();
+        }
         segs.push(DecodedSegment {
             text: node.text.to_string(),
             raw_span: (node.raw_start, node.raw_end),
@@ -2298,7 +3122,31 @@ fn backtrack_segments<'a>(arena: &[LatticeNode<'a>], mut cur: i32) -> Vec<Decode
         cur = node.prev;
     }
     segs.reverse();
-    segs
+
+    let mut num_switches = 0usize;
+    let mut prev_k: Option<SegKind> = None;
+    for s in &segs {
+        if s.kind == SegKind::Space {
+            continue;
+        }
+        if let Some(pk) = prev_k {
+            let p_cn = pk == SegKind::Chinese;
+            let c_cn = s.kind == SegKind::Chinese;
+            if p_cn != c_cn {
+                num_switches += 1;
+            }
+        }
+        prev_k = Some(s.kind);
+    }
+
+    (
+        segs,
+        path_feat,
+        num_segs,
+        num_switches,
+        all_chinese,
+        out_chars_total,
+    )
 }
 
 fn format_segments(segs: &[DecodedSegment], auto_space: bool) -> String {
@@ -2308,7 +3156,6 @@ fn format_segments(segs: &[DecodedSegment], auto_space: bool) -> String {
     for seg in segs {
         if seg.kind == SegKind::Space {
             if seg.text == " " && !out.is_empty() && !out.ends_with(' ') {
-                // Preserve spaces that the user explicitly typed.
                 out.push(' ');
             }
             continue;
@@ -2382,7 +3229,7 @@ mod unit_tests {
 
         auto.matches_at("doubshi", 3, &mut m);
         assert!(
-            m.iter().any(|x| x.canonical == "bu" && x.end_pos == 4 && x.is_abbrev),
+            m.iter().any(|x| x.canonical == "bu" && x.end_pos == 4 && x.is_abbrev()),
             "expected `b` in `doubshi` to match abbrev `bu`, got {:?}",
             m
         );

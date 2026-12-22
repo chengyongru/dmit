@@ -1,9 +1,11 @@
-//! Pure-Rust INT8 Self-Normalized GRU Micro-LM (`DMITMLM1` legacy word-level &
-//! `DMITMLM2` 0%-UNK CJK-char + English-word hybrid multi-layer GRU).
-//! Zero external runtime DLLs; runtime-dispatched 4-row unrolled AVX2+FMA SIMD kernel on x86_64
+//! Pure-Rust INT8 Self-Normalized GRU Micro-LM (`DMITMLM1` legacy word-level,
+//! `DMITMLM2` 0%-UNK CJK-char + English-word hybrid multi-layer GRU, and
+//! `DMITMLM3` with embedded `DMITNLS1` Neural Lattice Scorer trailer).
+//! Zero external runtime DLLs; runtime-dispatched 4-row unrolled AVX2+FMA SIMD kernel on x86/x86_64
 //! with portable scalar fallback and Prefix-Trie batch rescoring.
 
 use crate::lexicon::{TOK_BOS, TOK_NUM, TOK_UNK_CN, TOK_UNK_EN};
+use crate::scorer::NeuralLatticeScorer;
 use bytemuck::{cast_slice, Pod, Zeroable};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -92,13 +94,23 @@ pub struct GruState {
     pub num_layers: usize,
 }
 
+/// Detailed sequence log-probability statistics collected at zero extra matrix cost along the Prefix Trie.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SeqLmStats {
+    pub sum_lp: f32,
+    pub min_lp: f32,
+    pub first_lp: f32,
+    pub last_lp: f32,
+    pub tok_len: u16,
+}
+
 pub struct MicroLm {
     backing: Cow<'static, [u8]>,
     version: u32,
     vocab_size: usize,
     dim: usize,
     num_layers: usize,
-    // V2 char+en vocabulary lookup tables
+    // V2/V3 char+en vocabulary lookup tables
     char_map_off: usize,
     num_char_map: usize,
     cjk_lut: Vec<u16>,
@@ -111,6 +123,8 @@ pub struct MicroLm {
     layers: Vec<GruLayerWeights>,
     out_w: QMatRef,
     out_b_off: usize,
+    // Optional embedded DMITNLS1 Neural Lattice Scorer (present in DMITMLM3)
+    neural_scorer: Option<NeuralLatticeScorer>,
     bos_state: GruState,
     use_avx2: bool,
     model_uid: u64,
@@ -122,12 +136,14 @@ impl MicroLm {
             return Err("microlm file too short".into());
         }
         let magic = &bytes[0..8];
-        if magic == b"DMITMLM2" {
-            Self::from_bytes_v2(bytes)
+        if magic == b"DMITMLM3" {
+            Self::from_bytes_v2_or_v3(bytes, true)
+        } else if magic == b"DMITMLM2" {
+            Self::from_bytes_v2_or_v3(bytes, false)
         } else if magic == b"DMITMLM1" {
             Self::from_bytes_v1(bytes)
         } else {
-            Err("invalid microlm magic (expected DMITMLM1 or DMITMLM2)".into())
+            Err("invalid microlm magic (expected DMITMLM1, DMITMLM2, or DMITMLM3)".into())
         }
     }
 
@@ -206,16 +222,18 @@ impl MicroLm {
             vec![layer0],
             out_w,
             out_b_off,
+            None,
         )
     }
 
-    fn from_bytes_v2(bytes: Cow<'static, [u8]>) -> Result<Self, String> {
+    fn from_bytes_v2_or_v3(bytes: Cow<'static, [u8]>, expect_v3: bool) -> Result<Self, String> {
         if bytes.len() < 48 {
-            return Err("DMITMLM2 header too short".into());
+            return Err("DMITMLM2/3 header too short".into());
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if version != 2 {
-            return Err(format!("unsupported DMITMLM2 version {version}"));
+        let expected_ver = if expect_v3 { 3 } else { 2 };
+        if version != expected_ver {
+            return Err(format!("unsupported DMITMLM{expected_ver} version {version}"));
         }
         let vocab_size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         let dim = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
@@ -281,9 +299,15 @@ impl MicroLm {
         let out_w = Self::take_qmat(&bytes, &mut cursor, vocab_size, dim)?;
         let out_b_off = Self::take_f32_vec(&bytes, &mut cursor, vocab_size)?;
 
+        let neural_scorer = if expect_v3 {
+            Some(NeuralLatticeScorer::from_bytes_nls1(&bytes[cursor..])?)
+        } else {
+            None
+        };
+
         Self::finish_init(
             bytes,
-            2,
+            version,
             vocab_size,
             dim,
             num_layers,
@@ -298,6 +322,7 @@ impl MicroLm {
             layers,
             out_w,
             out_b_off,
+            neural_scorer,
         )
     }
 
@@ -319,6 +344,7 @@ impl MicroLm {
         layers: Vec<GruLayerWeights>,
         out_w: QMatRef,
         out_b_off: usize,
+        neural_scorer: Option<NeuralLatticeScorer>,
     ) -> Result<Self, String> {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         let use_avx2 =
@@ -349,12 +375,18 @@ impl MicroLm {
             layers,
             out_w,
             out_b_off,
+            neural_scorer,
             bos_state: zero_state,
             use_avx2,
             model_uid: NEXT_MODEL_UID.fetch_add(1, Ordering::Relaxed),
         };
         lm.bos_state = lm.step(&zero_state, TOK_BOS);
         Ok(lm)
+    }
+
+    #[inline]
+    pub fn neural_scorer(&self) -> Option<&NeuralLatticeScorer> {
+        self.neural_scorer.as_ref()
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -799,17 +831,16 @@ impl MicroLm {
 
 // Helper for Prefix-Trie scoring that safely handles one sequence being a strict prefix of another:
 impl MicroLm {
-    /// Exact BFS level-batched Prefix-Trie scorer: reads GRU weight matrices ONCE per 4 internal
-    /// trie nodes at the same depth (3-4x lower L2/L3 bandwidth, bit-identical scores) and never
-    /// steps leaf tokens.
-    pub fn score_sequences_trie(
+    /// Exact BFS level-batched Prefix-Trie scorer returning full `SeqLmStats` (`sum`, `min`,
+    /// `first`, `last`, `tok_len`) per sequence at zero extra matrix multiplications.
+    pub fn score_sequences_batch_stats(
         &self,
         base_state: &GruState,
         seqs: &[Vec<u16>],
-        out_scores: &mut Vec<f32>,
+        out_stats: &mut Vec<SeqLmStats>,
     ) {
-        out_scores.clear();
-        out_scores.resize(seqs.len(), 0.0);
+        out_stats.clear();
+        out_stats.resize(seqs.len(), SeqLmStats::default());
         if seqs.is_empty() {
             return;
         }
@@ -817,17 +848,25 @@ impl MicroLm {
         const NONE: u32 = u32::MAX;
         struct NodeMeta {
             tok: u16,
+            depth: u16,
             first_child: u32,
             next_sibling: u32,
             cum_score: f32,
+            min_score: f32,
+            first_score: f32,
+            last_score: f32,
         }
 
         let mut nodes: Vec<NodeMeta> = Vec::with_capacity(seqs.len() * 5 + 8);
         nodes.push(NodeMeta {
             tok: TOK_BOS,
+            depth: 0,
             first_child: NONE,
             next_sibling: NONE,
             cum_score: 0.0,
+            min_score: f32::INFINITY,
+            first_score: 0.0,
+            last_score: 0.0,
         });
 
         let mut seq_end_node: Vec<u32> = vec![0; seqs.len()];
@@ -849,11 +888,16 @@ impl MicroLm {
                 } else {
                     let new_id = nodes.len() as u32;
                     let prev_first = nodes[cur].first_child;
+                    let d = nodes[cur].depth + 1;
                     nodes.push(NodeMeta {
                         tok,
+                        depth: d,
                         first_child: NONE,
                         next_sibling: prev_first,
                         cum_score: 0.0,
+                        min_score: f32::INFINITY,
+                        first_score: 0.0,
+                        last_score: 0.0,
                     });
                     nodes[cur].first_child = new_id;
                     cur = new_id as usize;
@@ -862,7 +906,6 @@ impl MicroLm {
             seq_end_node[seq_idx] = cur as u32;
         }
 
-        // BFS level-by-level: only keep `GruState` alive for the current frontier and next frontier!
         let mut cur_ids: Vec<u32> = Vec::with_capacity(16);
         let mut cur_states: Vec<GruState> = Vec::with_capacity(16);
         cur_ids.push(0);
@@ -881,11 +924,17 @@ impl MicroLm {
             for (fi, &pid) in cur_ids.iter().enumerate() {
                 let p_state = &cur_states[fi];
                 let p_cum = nodes[pid as usize].cum_score;
+                let p_min = nodes[pid as usize].min_score;
+                let p_first = nodes[pid as usize].first_score;
                 let mut ch = nodes[pid as usize].first_child;
                 while ch != NONE {
                     let cu = ch as usize;
                     let tok = nodes[cu].tok;
-                    nodes[cu].cum_score = p_cum + self.score_token(p_state, tok);
+                    let step_lp = self.score_token(p_state, tok);
+                    nodes[cu].cum_score = p_cum + step_lp;
+                    nodes[cu].min_score = p_min.min(step_lp);
+                    nodes[cu].first_score = if nodes[cu].depth == 1 { step_lp } else { p_first };
+                    nodes[cu].last_score = step_lp;
                     if nodes[cu].first_child != NONE {
                         pending_prevs.push(*p_state);
                         pending_toks.push(tok);
@@ -921,8 +970,36 @@ impl MicroLm {
         }
 
         for (seq_idx, &nid) in seq_end_node.iter().enumerate() {
-            out_scores[seq_idx] = nodes[nid as usize].cum_score;
+            let nd = &nodes[nid as usize];
+            out_stats[seq_idx] = if nd.depth == 0 {
+                SeqLmStats::default()
+            } else {
+                SeqLmStats {
+                    sum_lp: nd.cum_score,
+                    min_lp: if nd.min_score.is_finite() {
+                        nd.min_score
+                    } else {
+                        0.0
+                    },
+                    first_lp: nd.first_score,
+                    last_lp: nd.last_score,
+                    tok_len: nd.depth,
+                }
+            };
         }
+    }
+
+    /// Exact BFS level-batched Prefix-Trie scorer returning cumulative log-prob per sequence.
+    pub fn score_sequences_trie(
+        &self,
+        base_state: &GruState,
+        seqs: &[Vec<u16>],
+        out_scores: &mut Vec<f32>,
+    ) {
+        let mut stats = Vec::with_capacity(seqs.len());
+        self.score_sequences_batch_stats(base_state, seqs, &mut stats);
+        out_scores.clear();
+        out_scores.extend(stats.iter().map(|s| s.sum_lp));
     }
 }
 
