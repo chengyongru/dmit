@@ -21,21 +21,23 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileSizeEx, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ,
     OPEN_EXISTING,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, IClassFactory, IClassFactory_Impl, CLSCTX_INPROC_SERVER,
-};
+use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+#[cfg(target_pointer_width = "64")]
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
-    KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    KEY_WOW64_32KEY, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
 };
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows::Win32::UI::TextServices::ITfTextInputProcessor;
+#[cfg(target_pointer_width = "64")]
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
-    GUID_TFCAT_TIP_KEYBOARD, ITfCategoryMgr, ITfInputProcessorProfiles, ITfTextInputProcessor,
+    GUID_TFCAT_TIP_KEYBOARD, ITfCategoryMgr, ITfInputProcessorProfiles,
 };
 use windows_core::{implement, Interface, Ref, Result, BOOL, GUID, HRESULT};
 
@@ -47,13 +49,17 @@ pub const CLSID_DMIT_STR: &str = "{6B4A8D12-5F3E-4C91-9A2B-D017F4E8C310}";
 pub const GUID_DMIT_PROFILE: GUID = GUID::from_u128(0xe28c5f41_9a7d_4138_b6f2_88c1a09d547e);
 
 /// Windows 11 Modern / UWP / Windows Terminal / SysTray capability categories
+#[cfg(target_pointer_width = "64")]
 const GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT: GUID =
     GUID::from_u128(0x13a016df_560b_46cd_947a_4c3af1e0e35d);
+#[cfg(target_pointer_width = "64")]
 const GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT: GUID =
     GUID::from_u128(0x25504fb4_7bab_4bc1_9c69_cf81890f0ef5);
+#[cfg(target_pointer_width = "64")]
 const GUID_TFCAT_TIPCAP_UIELEMENTENABLED: GUID =
     GUID::from_u128(0x49d2f9ce_1f5e_11d7_a6d3_00065b84435c);
 
+#[cfg(target_pointer_width = "64")]
 const LANGID_ZH_CN: u16 = 0x0804;
 
 static DLL_HMODULE: AtomicIsize = AtomicIsize::new(0);
@@ -292,12 +298,13 @@ fn reg_set_sz(hkey: HKEY, name: Option<&str>, value: &str) -> std::result::Resul
     }
 }
 
-fn register_com_server(dll_path: &str) -> std::result::Result<(), String> {
+fn register_com_server_with_sam(dll_path: &str, extra_sam: u32) -> std::result::Result<(), String> {
     let clsid_subkey = format!("SOFTWARE\\Classes\\CLSID\\{CLSID_DMIT_STR}");
     let inproc_subkey = format!("{clsid_subkey}\\InProcServer32");
 
     let w_clsid = wide_null(&clsid_subkey);
     let w_inproc = wide_null(&inproc_subkey);
+    let sam = REG_SAM_FLAGS(KEY_WRITE.0 | extra_sam);
 
     unsafe {
         let mut h_clsid = HKEY::default();
@@ -307,7 +314,7 @@ fn register_com_server(dll_path: &str) -> std::result::Result<(), String> {
             Some(0),
             PCWSTR::null(),
             REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
+            sam,
             None,
             &mut h_clsid,
             None,
@@ -326,7 +333,7 @@ fn register_com_server(dll_path: &str) -> std::result::Result<(), String> {
             Some(0),
             PCWSTR::null(),
             REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
+            sam,
             None,
             &mut h_inproc,
             None,
@@ -349,6 +356,14 @@ fn unregister_com_server() {
     unsafe {
         let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(w_clsid.as_ptr()));
     }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let wow_subkey = format!("SOFTWARE\\WOW6432Node\\Classes\\CLSID\\{CLSID_DMIT_STR}");
+        let w_wow = wide_null(&wow_subkey);
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(w_wow.as_ptr()));
+        }
+    }
 }
 
 #[no_mangle]
@@ -358,51 +373,80 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
             return E_FAIL;
         };
         let dll_str = dll_path.to_string_lossy().to_string();
-        if register_com_server(&dll_str).is_err() {
+        if register_com_server_with_sam(&dll_str, 0).is_err() {
             return E_FAIL;
         }
 
-        let profiles: Result<ITfInputProcessorProfiles> =
-            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER);
-        let Ok(profiles) = profiles else {
-            return E_FAIL;
-        };
-
-        if profiles.Register(&CLSID_DMIT_TIP).is_err() {
-            return E_FAIL;
+        // On 32-bit WOW64, only register the 32-bit CLSID InProcServer32 so we do not overwrite
+        // the 64-bit TSF profile IconFile or duplicate global category entries.
+        #[cfg(target_pointer_width = "32")]
+        {
+            let _ = KEY_WOW64_32KEY;
+            return S_OK;
         }
-        let desc: Vec<u16> = "DMIT (Don't Make Me Input Twice)".encode_utf16().collect();
-        let icon_file: Vec<u16> = dll_str.encode_utf16().collect();
-        if profiles
-            .AddLanguageProfile(
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let x86_dll = dll_path.with_file_name("dmit_tsf_x86.dll");
+            if x86_dll.exists() {
+                let x86_str = x86_dll.to_string_lossy().to_string();
+                let _ = register_com_server_with_sam(&x86_str, KEY_WOW64_32KEY.0);
+            }
+
+            let profiles: Result<ITfInputProcessorProfiles> =
+                CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER);
+            let Ok(profiles) = profiles else {
+                return E_FAIL;
+            };
+
+            if profiles.Register(&CLSID_DMIT_TIP).is_err() {
+                return E_FAIL;
+            }
+            let desc: Vec<u16> = "DMIT (Don't Make Me Input Twice)".encode_utf16().collect();
+            let icon_file: Vec<u16> = dll_str.encode_utf16().collect();
+            if profiles
+                .AddLanguageProfile(
+                    &CLSID_DMIT_TIP,
+                    LANGID_ZH_CN,
+                    &GUID_DMIT_PROFILE,
+                    &desc,
+                    &icon_file,
+                    0,
+                )
+                .is_err()
+            {
+                return E_FAIL;
+            }
+            let _ = profiles.EnableLanguageProfile(
                 &CLSID_DMIT_TIP,
                 LANGID_ZH_CN,
                 &GUID_DMIT_PROFILE,
-                &desc,
-                &icon_file,
-                0,
-            )
-            .is_err()
-        {
-            return E_FAIL;
-        }
-        let _ = profiles.EnableLanguageProfile(&CLSID_DMIT_TIP, LANGID_ZH_CN, &GUID_DMIT_PROFILE, true);
-        let _ = profiles.EnableLanguageProfileByDefault(&CLSID_DMIT_TIP, LANGID_ZH_CN, &GUID_DMIT_PROFILE, true);
+                true,
+            );
+            let _ = profiles.EnableLanguageProfileByDefault(
+                &CLSID_DMIT_TIP,
+                LANGID_ZH_CN,
+                &GUID_DMIT_PROFILE,
+                true,
+            );
 
-        if let Ok(cat_mgr) =
-            CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
-        {
-            for cat in [
-                GUID_TFCAT_TIP_KEYBOARD,
-                GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
-                GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
-                GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
-                GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
-            ] {
-                let _ = cat_mgr.RegisterCategory(&CLSID_DMIT_TIP, &cat, &CLSID_DMIT_TIP);
+            if let Ok(cat_mgr) = CoCreateInstance::<_, ITfCategoryMgr>(
+                &CLSID_TF_CategoryMgr,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) {
+                for cat in [
+                    GUID_TFCAT_TIP_KEYBOARD,
+                    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+                    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+                    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+                    GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+                ] {
+                    let _ = cat_mgr.RegisterCategory(&CLSID_DMIT_TIP, &cat, &CLSID_DMIT_TIP);
+                }
             }
+            S_OK
         }
-        S_OK
     }))
     .unwrap_or(E_FAIL)
 }
@@ -410,26 +454,35 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
 #[no_mangle]
 pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Ok(cat_mgr) =
-            CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
+        #[cfg(target_pointer_width = "64")]
         {
-            for cat in [
-                GUID_TFCAT_TIP_KEYBOARD,
-                GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
-                GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
-                GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
-                GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
-            ] {
-                let _ = cat_mgr.UnregisterCategory(&CLSID_DMIT_TIP, &cat, &CLSID_DMIT_TIP);
+            if let Ok(cat_mgr) = CoCreateInstance::<_, ITfCategoryMgr>(
+                &CLSID_TF_CategoryMgr,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) {
+                for cat in [
+                    GUID_TFCAT_TIP_KEYBOARD,
+                    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+                    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+                    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+                    GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+                ] {
+                    let _ = cat_mgr.UnregisterCategory(&CLSID_DMIT_TIP, &cat, &CLSID_DMIT_TIP);
+                }
             }
-        }
-        if let Ok(profiles) = CoCreateInstance::<_, ITfInputProcessorProfiles>(
-            &CLSID_TF_InputProcessorProfiles,
-            None,
-            CLSCTX_INPROC_SERVER,
-        ) {
-            let _ = profiles.RemoveLanguageProfile(&CLSID_DMIT_TIP, LANGID_ZH_CN, &GUID_DMIT_PROFILE);
-            let _ = profiles.Unregister(&CLSID_DMIT_TIP);
+            if let Ok(profiles) = CoCreateInstance::<_, ITfInputProcessorProfiles>(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) {
+                let _ = profiles.RemoveLanguageProfile(
+                    &CLSID_DMIT_TIP,
+                    LANGID_ZH_CN,
+                    &GUID_DMIT_PROFILE,
+                );
+                let _ = profiles.Unregister(&CLSID_DMIT_TIP);
+            }
         }
         unregister_com_server();
         S_OK

@@ -10,7 +10,7 @@ No cloud uploads. No floating status-bar clutter. No bloated LLM jitter. Just pu
 
 ### Install (Windows 11 x64 Pre-release)
 
-Download `dmit_0.1.0-alpha.5_x64-setup.exe` from [Releases](../../releases) and run it (Administrator required once to register the 64-bit TSF COM processor and UWP read permissions).
+Download `dmit_0.1.0-alpha.6_x64-setup.exe` from [Releases](../../releases) and run it (Administrator required once to register both 64-bit and 32-bit WOW64 TSF COM processors and UWP read permissions).
 
 - Select **DMIT (Don't Make Me Input Twice)** via `Win + Space`.
 - Or open **DMIT Workbench** from the Start Menu to test typing, inspect microsecond latency, and verify behavior immediately.

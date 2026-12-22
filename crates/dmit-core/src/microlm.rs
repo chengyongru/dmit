@@ -9,6 +9,11 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64 as x86_simd;
+#[cfg(target_arch = "x86")]
+use std::arch::x86 as x86_simd;
+
 const MAX_DIM: usize = 256;
 const MAX_LAYERS: usize = 2;
 const CJK_BASE: u32 = 0x4E00;
@@ -315,10 +320,10 @@ impl MicroLm {
         out_w: QMatRef,
         out_b_off: usize,
     ) -> Result<Self, String> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         let use_avx2 =
             std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
         let use_avx2 = false;
 
         let zero_state = GruState {
@@ -513,7 +518,7 @@ impl MicroLm {
 
     #[inline]
     fn dot_qrow(&self, qrow: &[i8], scale: f32, x: &[f32]) -> f32 {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         if self.use_avx2 {
             // SAFETY: `self.use_avx2` verified both AVX2 and FMA at runtime in `finish_init`.
             return unsafe { dot_qrow_avx2(qrow, scale, x) };
@@ -525,7 +530,7 @@ impl MicroLm {
     fn matvec_q_bias(&self, m: &QMatRef, bias: &[f32], x: &[f32], out: &mut [f32]) {
         let scales = self.f32_slice(m.scales_off, m.rows);
         let qdata = self.qmat_all_i8(m);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         if self.use_avx2 && (m.cols % 16 == 0) && (m.rows % 4 == 0) {
             // SAFETY: `self.use_avx2` verified AVX2+FMA; dimensions checked above.
             unsafe {
@@ -557,7 +562,7 @@ impl MicroLm {
         }
         let scales = self.f32_slice(m.scales_off, m.rows);
         let qdata = self.qmat_all_i8(m);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         if self.use_avx2 && (m.cols % 16 == 0) && (m.rows % 2 == 0) {
             if b == 4 {
                 let x_arr = [xs[0], xs[1], xs[2], xs[3]];
@@ -943,11 +948,11 @@ fn dot_qrow_scalar(qrow: &[i8], scale: f32, x: &[f32]) -> f32 {
     sum * scale
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
-unsafe fn hsum256_ps(acc: std::arch::x86_64::__m256) -> f32 {
-    use std::arch::x86_64::*;
+unsafe fn hsum256_ps(acc: x86_simd::__m256) -> f32 {
+    use x86_simd::*;
     let hi128 = _mm256_extractf128_ps::<1>(acc);
     let lo128 = _mm256_castps256_ps128(acc);
     let sum128 = _mm_add_ps(lo128, hi128);
@@ -957,10 +962,10 @@ unsafe fn hsum256_ps(acc: std::arch::x86_64::__m256) -> f32 {
     _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_qrow_avx2(qrow: &[i8], scale: f32, x: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
+    use x86_simd::*;
 
     let n = qrow.len().min(x.len());
     let q_ptr = qrow.as_ptr();
@@ -993,7 +998,7 @@ unsafe fn dot_qrow_avx2(qrow: &[i8], scale: f32, x: &[f32]) -> f32 {
 }
 
 /// 4-row unrolled AVX2+FMA INT8 matvec + bias: loads `x` once per 16 elements across 4 output rows.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn matvec_q_bias_avx2_4row(
     qdata: &[i8],
@@ -1004,7 +1009,7 @@ unsafe fn matvec_q_bias_avx2_4row(
     cols: usize,
     out: &mut [f32],
 ) {
-    use std::arch::x86_64::*;
+    use x86_simd::*;
 
     let q_base = qdata.as_ptr();
     let x_ptr = x.as_ptr();
@@ -1059,7 +1064,7 @@ unsafe fn matvec_q_bias_avx2_4row(
 
 /// 2-row x 4-vector AVX2+FMA INT8 batched matvec: reads every weight row ONCE across 4 input states
 /// (4x lower L2/L3 cache bandwidth per GRU step while keeping <= 11 YMM registers live).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn matvec_q_bias_avx2_batch4(
     qdata: &[i8],
@@ -1079,7 +1084,7 @@ unsafe fn matvec_q_bias_avx2_batch4(
     matvec_q_bias_avx2_batch4_ptrs(qdata, scales, bias, xs, rows, cols, &mut ptrs);
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn matvec_q_bias_avx2_batch4_ptrs(
     qdata: &[i8],
@@ -1090,7 +1095,7 @@ unsafe fn matvec_q_bias_avx2_batch4_ptrs(
     cols: usize,
     out_ptrs: &mut [*mut f32; 4],
 ) {
-    use std::arch::x86_64::*;
+    use x86_simd::*;
 
     let q_base = qdata.as_ptr();
     let x0 = xs[0].as_ptr();
@@ -1190,7 +1195,7 @@ mod tests {
         let scale = 0.015625f32;
         for len in [1usize, 7, 16, 192, 197] {
             let scalar = dot_qrow_scalar(&q[..len], scale, &x[..len]);
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
                 let simd = unsafe { dot_qrow_avx2(&q[..len], scale, &x[..len]) };
                 assert!(
@@ -1219,7 +1224,7 @@ mod tests {
         for c in 0..cols {
             x[c] = ((c as f32) * 0.11).cos() * 1.3;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             let mut out = vec![0.0f32; rows];
             unsafe {
@@ -1256,7 +1261,7 @@ mod tests {
                 xs[k][c] = (((c + k * 7) as f32) * 0.13).sin() * (1.1 + 0.2 * (k as f32));
             }
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             let mut o0 = vec![0.0f32; rows];
             let mut o1 = vec![0.0f32; rows];

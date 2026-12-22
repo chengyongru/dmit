@@ -9,7 +9,10 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, S_FALSE, S_OK};
-use windows::Win32::System::Com::IClassFactory;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IClassFactory, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::TextServices::{
     ITfCompositionSink, ITfDisplayAttributeInfo, ITfDisplayAttributeProvider, ITfKeyEventSink,
@@ -25,6 +28,20 @@ type FnDllCanUnloadNow = unsafe extern "system" fn() -> HRESULT;
 fn locate_built_dll() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().unwrap().parent().unwrap();
+    #[cfg(target_pointer_width = "32")]
+    {
+        for p in [
+            root.join("target").join("release").join("dmit_tsf_x86.dll"),
+            root.join("target")
+                .join("i686-pc-windows-gnullvm")
+                .join("release")
+                .join("dmit_tsf.dll"),
+        ] {
+            if p.exists() {
+                return p;
+            }
+        }
+    }
     for profile in ["release", "debug"] {
         let p = root.join("target").join(profile).join("dmit_tsf.dll");
         if p.exists() {
@@ -142,7 +159,14 @@ fn tsf_dll_exports_and_com_lifecycle_work_cleanly() {
         );
 
         // Live IPC bridge verification with `dmit-ctl.exe` (Vim Normal <-> Insert passthrough)
-        let ctl_path = dll_path.with_file_name("dmit-ctl.exe");
+        let ctl_path = {
+            let sibling = dll_path.with_file_name("dmit-ctl.exe");
+            if sibling.exists() {
+                sibling
+            } else {
+                root.join("target").join("release").join("dmit-ctl.exe")
+            }
+        };
         if ctl_path.exists() {
             let status_pass = std::process::Command::new(&ctl_path)
                 .args(["--global", "1033"])
@@ -217,5 +241,34 @@ fn tsf_dll_exports_and_com_lifecycle_work_cleanly() {
             "DLL refcount leaked after releasing COM objects"
         );
         let _ = FreeLibrary(hmod);
+    }
+}
+
+#[test]
+fn registered_com_activation_works_via_registry() {
+    if std::env::var("DMIT_VERIFY_REGISTERED_COM").as_deref() != Ok("1") {
+        return;
+    }
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr.is_ok();
+        let tip: ITfTextInputProcessor =
+            CoCreateInstance(&CLSID_DMIT_TIP, None, CLSCTX_INPROC_SERVER)
+                .expect("CoCreateInstance CLSID_DMIT_TIP via Windows registry");
+        let key_sink: ITfKeyEventSink = tip.cast().expect("QI ITfKeyEventSink");
+        let vk_j = windows::Win32::Foundation::WPARAM(b'J' as usize);
+        let lp_zero = windows::Win32::Foundation::LPARAM(0);
+        let eat_lower = key_sink
+            .OnTestKeyDown(None, vk_j, lp_zero)
+            .expect("OnTestKeyDown via registered COM server");
+        assert!(
+            eat_lower.as_bool(),
+            "expected registered COM TIP to intercept lowercase 'j' in bilingual mode"
+        );
+        drop(key_sink);
+        drop(tip);
+        if need_uninit {
+            CoUninitialize();
+        }
     }
 }

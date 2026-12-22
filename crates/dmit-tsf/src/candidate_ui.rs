@@ -59,14 +59,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
-    LoadCursorW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HCURSOR, HTCLIENT, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SPI_GETHIGHCONTRAST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, LoadCursorW,
+    RegisterClassExW, SetCursor, SetWindowPos, ShowWindow, SystemParametersInfoW, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HCURSOR, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE,
+    SPI_GETHIGHCONTRAST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CAPTURECHANGED, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
@@ -78,6 +77,30 @@ const CLASS_NAME_W: &[u16] = &[
 ];
 
 const PAGE_SIZE: usize = 5;
+
+#[cfg(target_pointer_width = "64")]
+#[inline]
+unsafe fn get_window_userdata(hwnd: HWND) -> isize {
+    windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+}
+
+#[cfg(target_pointer_width = "32")]
+#[inline]
+unsafe fn get_window_userdata(hwnd: HWND) -> isize {
+    windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, GWLP_USERDATA) as isize
+}
+
+#[cfg(target_pointer_width = "64")]
+#[inline]
+unsafe fn set_window_userdata(hwnd: HWND, val: isize) {
+    windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, val);
+}
+
+#[cfg(target_pointer_width = "32")]
+#[inline]
+unsafe fn set_window_userdata(hwnd: HWND, val: isize) {
+    windows::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, GWLP_USERDATA, val as i32);
+}
 const WHEEL_DELTA: i32 = 120;
 
 /// Shared corner radius matching Windows 11 `DWMWCP_ROUND` (`8.0 DIP`) across live & preview.
@@ -1820,7 +1843,7 @@ impl CandidatePopup {
                 event_callback: RefCell::new(None),
             });
             let data_ptr = Box::into_raw(data);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, data_ptr as isize);
+            set_window_userdata(hwnd, data_ptr as isize);
 
             Some(Self { hwnd, data_ptr })
         }
@@ -2191,7 +2214,7 @@ impl CandidatePopup {
 impl Drop for CandidatePopup {
     fn drop(&mut self) {
         unsafe {
-            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            set_window_userdata(self.hwnd, 0);
             let _ = DestroyWindow(self.hwnd);
             if !self.data_ptr.is_null() {
                 drop(Box::from_raw(self.data_ptr));
@@ -2246,7 +2269,7 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_DPICHANGED => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+            let ptr = get_window_userdata(hwnd) as *const WindowData;
             if let Some(wd) = ptr.as_ref() {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 if new_dpi >= 72 {
@@ -2258,7 +2281,7 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+            let ptr = get_window_userdata(hwnd) as *const WindowData;
             if let Some(wd) = ptr.as_ref() {
                 if is_theme_setting_change(lparam) {
                     refresh_system_theme(hwnd, wd);
@@ -2267,7 +2290,7 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+            let ptr = get_window_userdata(hwnd) as *const WindowData;
             if let Some(wd) = ptr.as_ref() {
                 refresh_system_theme(hwnd, wd);
             }
@@ -2275,7 +2298,7 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+                let ptr = get_window_userdata(hwnd) as *const WindowData;
                 if let Some(wd) = ptr.as_ref() {
                     let mut pt = POINT::default();
                     let hit = if GetCursorPos(&mut pt).is_ok()
@@ -2299,7 +2322,7 @@ unsafe extern "system" fn popup_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+            let ptr = get_window_userdata(hwnd) as *const WindowData;
             if let Some(wd) = ptr.as_ref() {
                 if !*wd.tracking_mouse.borrow() {
                     let mut tme = TRACKMOUSEEVENT {
@@ -2331,7 +2354,7 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+            let ptr = get_window_userdata(hwnd) as *const WindowData;
             if let Some(wd) = ptr.as_ref() {
                 *wd.tracking_mouse.borrow_mut() = false;
                 let changed = {
@@ -2347,7 +2370,7 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+            let ptr = get_window_userdata(hwnd) as *const WindowData;
             if let Some(wd) = ptr.as_ref() {
                 let (x_px, y_px) = lparam_client_xy(lparam);
                 let hit = {
@@ -2372,7 +2395,7 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+            let ptr = get_window_userdata(hwnd) as *const WindowData;
             let mut pending: Option<(Rc<dyn Fn(PopupEvent) + 'static>, PopupEvent)> = None;
             if let Some(wd) = ptr.as_ref() {
                 let down = std::mem::replace(&mut *wd.pressed.borrow_mut(), HoverTarget::None);
@@ -2423,14 +2446,14 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+            let ptr = get_window_userdata(hwnd) as *const WindowData;
             if let Some(wd) = ptr.as_ref() {
                 *wd.pressed.borrow_mut() = HoverTarget::None;
             }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+            let ptr = get_window_userdata(hwnd) as *const WindowData;
             let mut pending: Option<(Rc<dyn Fn(PopupEvent) + 'static>, PopupEvent)> = None;
             if let Some(wd) = ptr.as_ref() {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -2470,7 +2493,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             let dirty = ps.rcPaint;
 
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+            let ptr = get_window_userdata(hwnd) as *const WindowData;
             if let Some(wd) = ptr.as_ref() {
                 let mut crc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut crc);
