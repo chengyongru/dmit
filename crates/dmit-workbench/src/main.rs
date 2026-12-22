@@ -405,6 +405,21 @@ fn run_production_verification(engine: Arc<DmitEngine>) -> Result<(), String> {
         check_top("Rollover", raw, acc);
     }
 
+    for (raw, exact_expected) in [
+        ("rustzhendebuxing", "rust真的不行"),
+        ("wozaixieRustheshader", "我在写Rust和shader"),
+        ("damoyixiaUI", "打磨一下UI"),
+    ] {
+        sess.on_focus_change();
+        let cands = sess.decode_now(raw);
+        let top = cands.first().map(|c| c.text.as_str()).unwrap_or("");
+        if top != exact_expected {
+            failures.push(format!(
+                "[Case-Exact] `{raw}` -> got `{top}`, expected exact `{exact_expected}`"
+            ));
+        }
+    }
+
     sess.on_focus_change();
     assert_eq!(sess.handle_key(KeyInput::Char('3')), KeyAction::PassThrough);
     assert_eq!(sess.handle_key(KeyInput::Char('.')), KeyAction::PassThrough);

@@ -24,14 +24,14 @@ dependencies = [
 
 [[package]]
 name = "dmit-core"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "dmit-tsf"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "dmit-core",
  "windows",
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "dmit-workbench"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "dmit-core",
  "dmit-tsf",

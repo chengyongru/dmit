@@ -224,6 +224,9 @@ pub struct DecodeConfig {
     /// Append a trailing space when Space commits a pure ASCII/CLI candidate. Disabled by default
     /// so committed text matches user keystrokes strictly.
     pub append_space_after_ascii_commit: bool,
+    /// Replace lowercase English tokens with lexicon display casing (`rust` -> `Rust`).
+    /// Disabled by default so DMIT preserves exact user-typed casing.
+    pub auto_capitalize_english: bool,
     pub max_candidates: usize,
     /// Interpolation weight for the V2 0%-UNK char-hybrid neural LM (`0.0..=1.0`).
     pub nn_weight: f32,
@@ -234,6 +237,7 @@ impl Default for DecodeConfig {
         Self {
             auto_space_cjk_latin: false,
             append_space_after_ascii_commit: false,
+            auto_capitalize_english: false,
             max_candidates: 30,
             nn_weight: 0.45,
         }
@@ -540,6 +544,7 @@ impl Decoder {
                 &lower,
                 pos,
                 last_committed_kind,
+                cfg.auto_capitalize_english,
                 lexicon,
                 &mut scratch,
                 &mut edges_buf,
@@ -927,14 +932,20 @@ impl Decoder {
             }
             let mut en_pref = Vec::new();
             lexicon.lookup_english_prefix(&lower, 5, &mut en_pref);
+            let raw_has_upper = raw_input.bytes().any(|b| b.is_ascii_uppercase());
             for (rank, it) in en_pref.into_iter().enumerate() {
                 if candidates.len() >= cfg.max_candidates {
                     break;
                 }
-                if seen.insert(it.word.to_string()) {
-                    seen_norm.insert(normalize_dedup_key(it.word));
+                let word_text = if !cfg.auto_capitalize_english && !raw_has_upper {
+                    it.word.to_ascii_lowercase()
+                } else {
+                    it.word.to_string()
+                };
+                if seen.insert(word_text.clone()) {
+                    seen_norm.insert(normalize_dedup_key(&word_text));
                     candidates.push(Candidate {
-                        text: it.word.to_string(),
+                        text: word_text,
                         score: 40.0 - (rank as f32),
                         is_raw_ascii: true,
                         had_rollover: false,
@@ -1039,13 +1050,21 @@ impl Decoder {
                 if candidates.len() >= cfg.max_candidates + 2 {
                     break;
                 }
-                if seen.insert(it.word.to_string()) {
-                    seen_norm.insert(normalize_dedup_key(it.word));
+                let word_text = if !cfg.auto_capitalize_english && it.is_english() {
+                    raw_input.to_string()
+                } else {
+                    it.word.to_string()
+                };
+                let norm_k = normalize_dedup_key(&word_text);
+                if !seen.contains(&word_text) && (!it.is_english() || !seen_norm.contains(&norm_k))
+                {
+                    seen.insert(word_text.clone());
+                    seen_norm.insert(norm_k);
                     let key_w = format!("{lower}\t{}", it.word);
                     let boost = user_boosts.get(&key_w).copied().unwrap_or(0.0)
                         + user_boosts.get(it.word).copied().unwrap_or(0.0);
                     candidates.push(Candidate {
-                        text: it.word.to_string(),
+                        text: word_text,
                         score: it.log_prob + pen + boost,
                         is_raw_ascii: it.is_english(),
                         had_rollover: rolled,
@@ -1338,6 +1357,7 @@ impl Decoder {
         lower: &str,
         pos: usize,
         last_committed_kind: SegKind,
+        auto_capitalize_english: bool,
         lexicon: &'a Lexicon,
         scratch: &mut ExpandScratch<'a>,
         out: &mut Vec<Edge<'a>>,
@@ -1756,9 +1776,10 @@ impl Decoder {
 
                 if !skip {
                     matched_known_en_at_pos = true;
-                    let surface: &'a str = if has_upper {
-                        raw_sub
-                    } else if is_whole_delimited && it.word == "HEAD" {
+                    let surface: &'a str = if !auto_capitalize_english
+                        || has_upper
+                        || (is_whole_delimited && it.word == "HEAD")
+                    {
                         raw_sub
                     } else {
                         it.word
@@ -1840,7 +1861,11 @@ impl Decoder {
                             let end = pos + klen;
                             let raw_sub = &raw[pos..end];
                             let has_upper = raw_sub.bytes().any(|b| b.is_ascii_uppercase());
-                            let surface: &'a str = if has_upper { raw_sub } else { display };
+                            let surface: &'a str = if !auto_capitalize_english || has_upper {
+                                raw_sub
+                            } else {
+                                display
+                            };
                             let ch_adj = if key == "nba" { -0.8 } else { 0.25 };
                             out.push(Edge {
                                 end_pos: end,

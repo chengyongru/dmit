@@ -111,10 +111,33 @@ fn tier2_zero_shift_mixed_cn_and_tech_english() {
         assert_top_one_of(&mut sess, raw, acc);
     }
 
-    // Verify homophone diversity: `damoyixiaui` ranks `打磨一下UI` #1 and preserves >= 3 distinct Chinese options!
+    // Verify exact user-typed ASCII casing preservation by default (never auto-capitalize lowercase keystrokes)
+    for (raw, exact_expected) in [
+        ("rustzhendebuxing", "rust真的不行"),
+        ("wozaixierustheshader", "我在写rust和shader"),
+        ("wozaixieRustheshader", "我在写Rust和shader"),
+        ("damoyixiaUI", "打磨一下UI"),
+        ("zhegepryougebug", "这个pr有个bug"),
+        ("rust", "rust"),
+        ("json", "json"),
+    ] {
+        sess.on_focus_change();
+        let cands = sess.decode_now(raw);
+        assert_eq!(
+            cands[0].text, exact_expected,
+            "expected exact casing `{exact_expected}` for `{raw}`, got `{}`",
+            cands[0].text
+        );
+    }
+    sess.on_focus_change();
+    let pyth = sess.decode_now("pyth");
+    assert_eq!(pyth[0].text, "pyth");
+    assert_eq!(pyth[1].text, "python");
+
+    // Verify homophone diversity: `damoyixiaui` ranks `打磨一下ui` #1 and preserves >= 3 distinct Chinese options!
     sess.on_focus_change();
     let damo_cands = sess.decode_now("damoyixiaui");
-    assert_eq!(damo_cands[0].text, "打磨一下UI");
+    assert_eq!(damo_cands[0].text, "打磨一下ui");
     assert!(
         !damo_cands[0].text.contains(' '),
         "must not insert unasked-for spaces by default, got `{}`",
@@ -134,18 +157,22 @@ fn tier2_zero_shift_mixed_cn_and_tech_english() {
     match sess.handle_key(KeyInput::Space) {
         KeyAction::Commit(txt) => {
             assert!(
-                txt.eq_ignore_ascii_case("rust") && !txt.ends_with(' '),
-                "expected no trailing space on ASCII Space-commit, got `{txt}`"
+                txt == "rust" && !txt.ends_with(' '),
+                "expected exact lowercase `rust` with no trailing space, got `{txt}`"
             );
         }
         other => panic!("expected Commit for `rust` + Space, got {other:?}"),
     }
 
-    // Opt-in auto_space_cjk_latin still works cleanly when explicitly enabled.
+    // Opt-in auto_space_cjk_latin and auto_capitalize_english still work cleanly when explicitly enabled.
     sess.config.auto_space_cjk_latin = true;
     sess.on_focus_change();
     let spaced = sess.decode_now("damoyixiaui");
-    assert_eq!(spaced[0].text, "打磨一下 UI");
+    assert_eq!(spaced[0].text, "打磨一下 ui");
+    sess.config.auto_capitalize_english = true;
+    sess.on_focus_change();
+    let spaced_cap = sess.decode_now("damoyixiaui");
+    assert_eq!(spaced_cap[0].text, "打磨一下 UI");
 }
 
 #[test]
